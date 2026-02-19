@@ -16,15 +16,18 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 # Seat capacity by IATA aircraft type code
 AIRCRAFT_CAPACITY = {
     "B737": 162, "B738": 189, "B739": 215,
+    "B757": 195, "B767": 218,
     "A319": 128, "A320": 150, "A321": 185,
+    "BCS1": 110,                             # Airbus A220-100
     "B777": 314, "B772": 305, "B773": 396,
     "B747": 416, "B748": 467,
-    "A332": 253, "A333": 277, "A359": 314,
+    "A332": 253, "A333": 277, "A346": 315, "A359": 314,
     "A380": 555, "A388": 555,
     "B787": 248, "B788": 248, "B789": 296,
-    "E175": 76,  "E190": 98,
+    "E170": 68,  "E175": 76,  "E190": 98,
     "CRJ": 50,   "CR9": 76,
-    "DH8": 78,   "DEFAULT": 150,
+    "DH8": 78,   "AT72": 70,
+    "DEFAULT": 150,
 }
 
 # Cabin class specs: ratio of seats, fare class codes, and base fare multiplier
@@ -60,9 +63,8 @@ class BookingDataQualityValidator:
         warnings = []
 
         required_fields = [
-            "booking_id", "pnr", "customer_id", "flight_iata",
-            "flight_date", "cabin_class", "fare_class",
-            "total_fare_usd", "status",
+            "booking_id", "pnr", "customer_id", "flight_id", "flight_iata",
+            "cabin_class", "fare_class", "total_fare_usd", "status",
         ]
         for field in required_fields:
             if not booking.get(field):
@@ -136,15 +138,15 @@ def _sample_days_before_flight():
     """
     r = random.random()
     if r < 0.15:
-        return random.randint(91, 365)   # Very early planners
+        return random.randint(91, 365)
     elif r < 0.42:
-        return random.randint(31, 90)    # Advance purchase
+        return random.randint(31, 90)
     elif r < 0.72:
-        return random.randint(8, 30)     # Standard window
+        return random.randint(8, 30)
     elif r < 0.92:
-        return random.randint(3, 7)      # Short notice
+        return random.randint(3, 7)
     else:
-        return random.randint(0, 2)      # Last minute / same-day
+        return random.randint(0, 2)
 
 
 def _seat_for_cabin(cabin, capacity):
@@ -164,9 +166,7 @@ def _seat_for_cabin(cabin, capacity):
 
 
 def _booking_status(flight_status, flight_dep_time, days_before):
-    """
-    Derive booking status from flight state and proximity to departure.
-    """
+    """Derive booking status from flight state and proximity to departure."""
     now = datetime.now(timezone.utc)
 
     if flight_status == "cancelled":
@@ -191,28 +191,38 @@ def generate_bookings_for_flight(flight):
     """
     Generate passenger booking records for a single flight.
 
-    - Load factor: 78-95% (cancelled flights retain bookings made pre-cancellation)
-    - Cabin split: ~5% First, ~10% Business, ~85% Economy
-    - Pricing: dynamic based on days_before_flight
-    - ~40% of passengers enrolled in loyalty program
-    - ~25% purchase extra bag, ~30% select meal preference
+    booking_id  : UUID PK
+    flight_id   : UUID FK → flights.flight_id
+    customer_id : UUID (anonymous passenger identifier)
+
+    Derived columns removed (join from flights/airplanes instead):
+      flight_date, airline_iata, aircraft_type, aircraft_capacity,
+      load_factor, distance_km, flight_category
     """
     flight_status = flight.get("flight_status", "scheduled")
-    flight_iata = flight["flight"]["iata"]
-    airline_iata = flight["airline"]["iata"]
-    flight_date = flight.get("flight_date", "")
-    distance_km = float(flight.get("route", {}).get("distance_km", 800))
 
-    aircraft_type = flight.get("aircraft", {}).get("iata", "DEFAULT")
-    capacity = AIRCRAFT_CAPACITY.get(aircraft_type, AIRCRAFT_CAPACITY["DEFAULT"])
+    # Flat field accesses (refactored schema)
+    flight_id   = flight.get("flight_id")                       # UUID FK
+    flight_iata = flight["flight_iata"]
+    airline_iata = flight["airline_iata"]
 
-    load_factor = random.uniform(0.70, 0.90) if flight_status == "cancelled" \
+    # distance_km is used only for fare calculation; not stored in the record
+    distance_km = float(flight.get("distance_km", 800))
+
+    # aircraft capacity for load calculation; not stored in the record
+    aircraft_type_iata = flight.get("aircraft_type_iata", "DEFAULT")
+    capacity = AIRCRAFT_CAPACITY.get(aircraft_type_iata, AIRCRAFT_CAPACITY["DEFAULT"])
+
+    load_factor = (
+        random.uniform(0.70, 0.90) if flight_status == "cancelled"
         else random.uniform(0.78, 0.95)
+    )
     num_passengers = max(1, int(capacity * load_factor))
 
+    # Used for fare lookup only; not stored in booking record
     flight_category = _get_flight_category(distance_km)
 
-    dep_str = flight["departure"]["scheduled"]
+    dep_str = flight["departure_scheduled_utc"]
     try:
         dep_time = datetime.fromisoformat(dep_str.replace("Z", "+00:00"))
     except ValueError:
@@ -234,9 +244,11 @@ def generate_bookings_for_flight(flight):
         used_seats.add(seat)
 
         days_before = _sample_days_before_flight()
-        booking_time = dep_time - timedelta(days=days_before,
-                                            hours=random.randint(0, 23),
-                                            minutes=random.randint(0, 59))
+        booking_time = dep_time - timedelta(
+            days=days_before,
+            hours=random.randint(0, 23),
+            minutes=random.randint(0, 59),
+        )
 
         base_fare = BASE_FARES[flight_category][cabin]
         price_mult = _dynamic_price_multiplier(days_before)
@@ -247,10 +259,16 @@ def generate_bookings_for_flight(flight):
         customer_id = str(uuid.uuid4())
 
         has_loyalty = random.random() < 0.40
-        loyalty_tier = random.choices(LOYALTY_TIERS, weights=LOYALTY_WEIGHTS)[0] if has_loyalty else None
-        loyalty_number = f"{airline_iata}{random.randint(100_000_000, 999_999_999)}" if has_loyalty else None
+        loyalty_tier = (
+            random.choices(LOYALTY_TIERS, weights=LOYALTY_WEIGHTS)[0] if has_loyalty else None
+        )
+        loyalty_number = (
+            f"{airline_iata}{random.randint(100_000_000, 999_999_999)}" if has_loyalty else None
+        )
 
-        extra_bag = random.random() < 0.25
+        # Premium cabins include generous checked-bag allowances; far fewer need extras
+        extra_bag_prob = 0.05 if cabin == "First" else (0.10 if cabin == "Business" else 0.25)
+        extra_bag = random.random() < extra_bag_prob
         bag_fee = round(random.uniform(30.0, 75.0), 2) if extra_bag else None
 
         # Meal preference: always for premium cabins, 30% for economy
@@ -265,52 +283,63 @@ def generate_bookings_for_flight(flight):
         refund_amount = None
         if status in ("Cancelled", "Refund Pending"):
             if flight_status == "cancelled":
-                # Airline-initiated cancellation → full refund
                 refund_amount = round(total_fare, 2)
             elif days_before >= 14:
                 cancellation_fee = round(total_fare * random.uniform(0.10, 0.20), 2)
                 refund_amount = round(total_fare - cancellation_fee, 2)
             else:
-                # Within 14 days — higher penalty
                 cancellation_fee = round(total_fare * random.uniform(0.30, 0.50), 2)
                 refund_amount = round(total_fare - cancellation_fee, 2)
 
         booking = {
-            "booking_id": str(uuid.uuid4()),
-            "pnr": _generate_pnr(),
-            "customer_id": customer_id,
-            "customer_name": fake.name(),
+            # ── Primary key ──────────────────────────────────────────────────
+            "booking_id":   str(uuid.uuid4()),   # UUID PK
+
+            # ── Dimension FKs ────────────────────────────────────────────────
+            "flight_id":    flight_id,            # UUID FK → flights.flight_id
+            "customer_id":  customer_id,          # UUID (anonymous passenger)
+
+            # ── Natural keys (for readability) ───────────────────────────────
+            "flight_iata":  flight_iata,
+            "pnr":          _generate_pnr(),
+
+            # ── Customer info ────────────────────────────────────────────────
+            "customer_name":  fake.name(),
             "customer_email": fake.email(),
-            "flight_iata": flight_iata,
-            "flight_date": flight_date,
-            "airline_iata": airline_iata,
-            "cabin_class": cabin,
-            "fare_class": fare_class,
-            "seat_number": seat,
+
+            # ── Booking details ──────────────────────────────────────────────
+            "cabin_class":     cabin,
+            "fare_class":      fare_class,
+            "seat_number":     seat,
             "booking_channel": random.choices(
                 [b[0] for b in BOOKING_CHANNELS],
                 weights=[b[1] for b in BOOKING_CHANNELS],
             )[0],
-            "booking_time": booking_time.isoformat(),
+            "booking_time":       booking_time.isoformat(),
             "days_before_flight": days_before,
-            "base_fare_usd": base_fare_final,
-            "taxes_fees_usd": taxes,
-            "total_fare_usd": total_fare,
+
+            # ── Fare breakdown ───────────────────────────────────────────────
+            "base_fare_usd":   base_fare_final,
+            "taxes_fees_usd":  taxes,
+            "total_fare_usd":  total_fare,
+
+            # ── Status ───────────────────────────────────────────────────────
             "status": status,
+
+            # ── Loyalty ──────────────────────────────────────────────────────
             "loyalty_number": loyalty_number,
-            "loyalty_tier": loyalty_tier,
-            "extra_bag": extra_bag,
-            "bag_fee_usd": bag_fee,
+            "loyalty_tier":   loyalty_tier,
+
+            # ── Ancillaries ──────────────────────────────────────────────────
+            "extra_bag":       extra_bag,
+            "bag_fee_usd":     bag_fee,
             "meal_preference": meal_pref,
+
+            # ── Cancellation ─────────────────────────────────────────────────
             "cancellation_fee_usd": cancellation_fee,
-            "refund_amount_usd": refund_amount,
-            "aircraft_type": aircraft_type,
-            "aircraft_capacity": capacity,
-            "load_factor": round(load_factor, 3),
-            "distance_km": distance_km,
-            "flight_category": flight_category,
+            "refund_amount_usd":    refund_amount,
+
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "data_quality_version": "2.0",
         }
         booking = inject_faults(booking, "bookings")
         bookings.append(booking)
@@ -384,7 +413,7 @@ def generate_bookings_data(flights):
 
 if __name__ == "__main__":
     bucket_name = os.getenv("BUCKET_NAME", "aviation-data")
-    flights_prefix = "raw/flights/"
+    flights_prefix  = "raw/flights/"
     bookings_prefix = "raw/bookings/"
 
     minio_client = boto3.client(

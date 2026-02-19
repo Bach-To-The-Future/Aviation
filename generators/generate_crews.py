@@ -1,5 +1,6 @@
 import json
 import os
+import uuid
 import random
 import logging
 import boto3
@@ -13,7 +14,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 # Crew requirements by flight duration category
 # Short-haul  < 3 hrs  : 1 Captain, 1 FO, 2-3 FAs
 # Medium-haul 3-8 hrs  : 1 Captain, 1 FO, 1 Purser, 3-5 FAs
-# Long-haul   > 8 hrs  : 2 Captains, 2 FOs, 1 Purser, 6-10 FAs  (augmented crew per FAA 117)
+# Long-haul   ≥ 8 hrs  : 2 Captains, 2 FOs, 1 Purser, 6-10 FAs  (augmented crew per FAA 117)
 CREW_REQUIREMENTS = {
     "short_haul": {
         "Captain": 1,
@@ -48,27 +49,24 @@ class CrewRosterDataQualityValidator:
         warnings = []
 
         required_fields = [
-            "crew_id", "name", "role", "airline", "flight_iata",
+            "roster_id", "employee_id", "flight_id", "flight_iata",
             "flight_date", "duty_start_time", "duty_end_time", "status"
         ]
         for field in required_fields:
             if not entry.get(field):
                 errors.append(f"Missing field: {field}")
 
-        if flight and entry.get("airline") != flight["airline"]["name"]:
+        # Airline consistency: check via UUID FK (flat schema)
+        if flight and entry.get("airline_id") != flight.get("airline_id"):
             errors.append(
-                f"Airline mismatch ({entry['airline']} vs {flight['airline']['name']})"
-            )
-
-        if employee and entry.get("role") != employee.get("role"):
-            warnings.append(
-                f"Role mismatch for {entry['crew_id']} ({entry['role']} vs {employee.get('role')})"
+                f"Airline FK mismatch (roster airline_id={entry.get('airline_id')} "
+                f"vs flight airline_id={flight.get('airline_id')})"
             )
 
         try:
-            check_in = datetime.fromisoformat(entry["check_in_time"].replace("Z", "+00:00"))
+            check_in   = datetime.fromisoformat(entry["check_in_time"].replace("Z", "+00:00"))
             duty_start = datetime.fromisoformat(entry["duty_start_time"].replace("Z", "+00:00"))
-            duty_end = datetime.fromisoformat(entry["duty_end_time"].replace("Z", "+00:00"))
+            duty_end   = datetime.fromisoformat(entry["duty_end_time"].replace("Z", "+00:00"))
 
             if check_in >= duty_start:
                 warnings.append("Check-in time after duty start")
@@ -79,12 +77,13 @@ class CrewRosterDataQualityValidator:
             if not (2 <= duty_hours <= 16):
                 warnings.append(f"Unusual duty duration: {duty_hours:.1f} hrs")
 
+            # Verify duty window covers the flight (flat field names)
             if flight:
                 flight_dep = datetime.fromisoformat(
-                    flight["departure"]["scheduled"].replace("Z", "+00:00")
+                    flight["departure_scheduled_utc"].replace("Z", "+00:00")
                 )
                 flight_arr = datetime.fromisoformat(
-                    flight["arrival"]["scheduled"].replace("Z", "+00:00")
+                    flight["arrival_scheduled_utc"].replace("Z", "+00:00")
                 )
                 if duty_start > flight_dep:
                     warnings.append("Duty start after flight departure")
@@ -115,56 +114,71 @@ def generate_crew_data(flights_data, employees_data):
     """
     Generate consistent, validated crew rosters.
 
-    Key realism improvements:
+    roster_id   : UUID PK
+    employee_id : UUID FK → employees.employee_id  (was crew_id)
+    flight_id   : UUID FK → flights.flight_id
+    airline_id  : UUID FK → airlines.airline_id (via flight)
+
+    Removed denormalised fields (join from employees/flights instead):
+      name, role, airline, departure_airport, arrival_airport
+
+    Key realism:
     - FAA Part 117: 10-hour minimum rest between duty periods enforced
-    - Base airport preference: crew whose base_airport matches departure airport are preferred
+    - Base airport preference: crew whose base_airport_iata matches departure airport preferred
     - Duty period windows are consistent with flight windows
     """
     rosters = []
     crew_pool = [emp for emp in employees_data if emp.get("status") == "Active"]
 
     # Track each employee's last duty_end to enforce FAA minimum rest
-    # crew_last_duty_end: employee_id -> last duty_end datetime
     crew_last_duty_end = {}
 
     # Track current duty assignments to avoid overlaps
     crew_assignments = {}
 
-    validation_errors = 0
+    validation_errors   = 0
     validation_warnings = 0
 
+    # Accumulate role counts for metadata (role not stored in individual record)
+    role_counts = {}
+
     for flight in flights_data:
-        flight_status = flight.get("flight_status", "scheduled")
-        if flight_status == "cancelled":
+        if flight.get("flight_status") == "cancelled":
             continue
 
-        airline_name = flight["airline"]["name"]
-        airline_crew = [c for c in crew_pool if c["airline"] == airline_name]
+        # Flat field accesses (refactored schema)
+        flight_id   = flight.get("flight_id")       # UUID FK
+        airline_id  = flight.get("airline_id")       # UUID FK
+        flight_iata = flight["flight_iata"]
+        flight_date = flight.get("flight_date", "")
+        dep_airport_iata = flight["origin_iata"]
+
+        # Match crew by airline_id (UUID FK, not name string)
+        airline_crew = [c for c in crew_pool if c.get("airline_id") == airline_id]
         if not airline_crew:
             logging.warning(
-                f"No crew available for {airline_name} (flight {flight['flight']['iata']})"
+                f"No crew available for airline_id={airline_id} (flight {flight_iata})"
             )
             continue
 
         try:
             dep_time = datetime.fromisoformat(
-                flight["departure"]["scheduled"].replace("Z", "+00:00")
+                flight["departure_scheduled_utc"].replace("Z", "+00:00")
             )
             arr_time = datetime.fromisoformat(
-                flight["arrival"]["scheduled"].replace("Z", "+00:00")
+                flight["arrival_scheduled_utc"].replace("Z", "+00:00")
             )
         except (KeyError, ValueError):
-            logging.warning(f"Invalid flight times for {flight['flight']['iata']}")
+            logging.warning(f"Invalid flight times for {flight_iata}")
             continue
 
         flight_category = determine_flight_duration_category(dep_time, arr_time)
-        requirements = CREW_REQUIREMENTS[flight_category]
+        requirements    = CREW_REQUIREMENTS[flight_category]
 
-        check_in_time = dep_time - timedelta(hours=2)
+        check_in_time   = dep_time - timedelta(hours=2)
         duty_start_time = dep_time - timedelta(minutes=90)
-        duty_end_time = arr_time + timedelta(minutes=45)
+        duty_end_time   = arr_time + timedelta(minutes=45)
 
-        dep_airport_iata = flight["departure"]["iata"]
         roster_entries = []
 
         for role, count in requirements.items():
@@ -172,14 +186,11 @@ def generate_crew_data(flights_data, employees_data):
             if count == 0:
                 continue
 
-            role_crew = [c for c in airline_crew if c["role"] == role]
+            role_crew = [c for c in airline_crew if c.get("role") == role]
             if not role_crew:
-                logging.warning(f"No {role} available for {airline_name}")
+                logging.warning(f"No {role} available for airline_id={airline_id}")
                 continue
 
-            # PRIORITY 1: crew based at the departure airport with sufficient rest
-            # PRIORITY 2: any crew with sufficient rest
-            # PRIORITY 3: any available crew (safety fallback)
             def has_sufficient_rest(emp_id):
                 last_end = crew_last_duty_end.get(emp_id)
                 if last_end is None:
@@ -194,10 +205,12 @@ def generate_crew_data(flights_data, employees_data):
                     for start, end in prev_duties
                 )
 
-            # Filter by base airport first (preferred), fall back to all airline crew
+            # PRIORITY 1: crew based at the departure airport with sufficient rest
+            # PRIORITY 2: any rested crew from this airline
+            # PRIORITY 3: any available crew (safety fallback)
             base_matched = [
                 c for c in role_crew
-                if c.get("base_airport") == dep_airport_iata
+                if c.get("base_airport_iata") == dep_airport_iata
                 and has_sufficient_rest(c["employee_id"])
                 and no_overlap(c["employee_id"])
             ]
@@ -211,7 +224,6 @@ def generate_crew_data(flights_data, employees_data):
                 if no_overlap(c["employee_id"])
             ]
 
-            # Choose the best available pool
             if base_matched:
                 candidate_pool = base_matched
             elif rested_available:
@@ -224,7 +236,6 @@ def generate_crew_data(flights_data, employees_data):
             for emp in selected:
                 emp_id = emp["employee_id"]
 
-                # Record duty for rest enforcement and overlap avoidance
                 crew_last_duty_end[emp_id] = duty_end_time
                 crew_assignments.setdefault(emp_id, []).append(
                     (duty_start_time, duty_end_time)
@@ -232,30 +243,38 @@ def generate_crew_data(flights_data, employees_data):
 
                 now = datetime.now(timezone.utc)
                 if now < duty_start_time:
-                    status = "Assigned"
+                    # ~15% of future assignments are standby reserves (FAA Part 117 §117.21)
+                    status = random.choices(
+                        ["Assigned", "On Standby"], weights=[85, 15]
+                    )[0]
                 elif duty_start_time <= now <= duty_end_time:
                     status = "In Progress"
                 else:
                     status = "Completed"
 
                 entry = {
-                    "roster_id": f"R{len(rosters) + len(roster_entries) + 1:06d}",
-                    "crew_id": emp_id,
-                    "name": emp["name"],
-                    "role": emp["role"],
-                    "airline": emp["airline"],
-                    "flight_iata": flight["flight"]["iata"],
-                    "flight_date": flight["flight_date"],
-                    "departure_airport": dep_airport_iata,
-                    "arrival_airport": flight["arrival"]["iata"],
-                    "check_in_time": check_in_time.isoformat(),
-                    "duty_start_time": duty_start_time.isoformat(),
-                    "duty_end_time": duty_end_time.isoformat(),
-                    "status": status,
+                    # ── Primary key ────────────────────────────────────────────
+                    "roster_id": str(uuid.uuid4()),   # UUID PK
+
+                    # ── Dimension FKs ──────────────────────────────────────────
+                    "employee_id": emp_id,             # UUID FK → employees
+                    "flight_id":   flight_id,          # UUID FK → flights
+                    "airline_id":  airline_id,         # UUID FK → airlines (via flight)
+
+                    # ── Natural keys (for readability) ─────────────────────────
+                    "flight_iata": flight_iata,
+                    "flight_date": flight_date,
+
+                    # ── Scheduling ─────────────────────────────────────────────
+                    "check_in_time":    check_in_time.isoformat(),
+                    "duty_start_time":  duty_start_time.isoformat(),
+                    "duty_end_time":    duty_end_time.isoformat(),
+                    "status":           status,
+
+                    # ── Metadata ───────────────────────────────────────────────
                     "flight_duration_category": flight_category,
-                    "base_airport_match": emp.get("base_airport") == dep_airport_iata,
+                    "base_airport_match": emp.get("base_airport_iata") == dep_airport_iata,
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                    "data_quality_version": "2.0"
                 }
 
                 entry = inject_faults(entry, "crews")
@@ -269,6 +288,8 @@ def generate_crew_data(flights_data, employees_data):
                 if warnings:
                     validation_warnings += len(warnings)
 
+                # Track role for metadata only (not stored in record)
+                role_counts[role] = role_counts.get(role, 0) + 1
                 roster_entries.append(entry)
 
         rosters.extend(roster_entries)
@@ -277,9 +298,8 @@ def generate_crew_data(flights_data, employees_data):
         max(0, 1 - (validation_errors * 0.1 + validation_warnings * 0.02)), 3
     )
 
-    role_counts, status_counts = {}, {}
+    status_counts = {}
     for r in rosters:
-        role_counts[r["role"]] = role_counts.get(r["role"], 0) + 1
         status_counts[r["status"]] = status_counts.get(r["status"], 0) + 1
 
     base_match_count = sum(1 for r in rosters if r.get("base_airport_match"))
@@ -307,10 +327,10 @@ def generate_crew_data(flights_data, employees_data):
 
 
 if __name__ == "__main__":
-    bucket_name = os.getenv("BUCKET_NAME", "aviation-data")
-    flights_prefix = "raw/flights/"
+    bucket_name      = os.getenv("BUCKET_NAME", "aviation-data")
+    flights_prefix   = "raw/flights/"
     employees_prefix = "raw/employees/"
-    crew_prefix = "raw/crews/"
+    crew_prefix      = "raw/crews/"
 
     minio_client = boto3.client(
         "s3",
@@ -320,7 +340,7 @@ if __name__ == "__main__":
     )
 
     try:
-        flights_data = load_json_from_minio(minio_client, bucket_name, flights_prefix)
+        flights_data   = load_json_from_minio(minio_client, bucket_name, flights_prefix)
         employees_data = load_json_from_minio(minio_client, bucket_name, employees_prefix)
 
         if not flights_data or not employees_data:

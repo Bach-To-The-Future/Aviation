@@ -21,7 +21,7 @@ class DataQualityValidator:
     def validate_airline(airline):
         errors = []
 
-        required_fields = ['airline_uuid', 'airline_name', 'iata_code', 'icao_code',
+        required_fields = ['airline_id', 'airline_name', 'iata_code', 'icao_code',
                            'country_iso2', 'status', 'fleet_size']
         for field in required_fields:
             if not airline.get(field):
@@ -50,11 +50,12 @@ class DataQualityValidator:
         return errors
 
 
-def generate_fake_airline(airport_iata_codes=None):
+def generate_fake_airline(airports=None):
     """
     Generate a single fake airline.
-    hub_code is drawn from actual generated airports when available,
-    ensuring routes can be built on a valid hub-spoke topology.
+    hub_airport_id is set from actual airport records when available,
+    enabling FK-based joins in downstream analytics.
+    airports: list of airport dicts with airport_id and iata_code.
     """
     airline_name = fake.company() + " " + random.choice(["Airlines", "Airways", "Air", "Express"])
     iata_code = ''.join(random.choices('ABCDEFGHIJKLMNOPQRSTUVWXYZ', k=2))
@@ -81,37 +82,45 @@ def generate_fake_airline(airport_iata_codes=None):
     else:
         status = random.choices(["active", "inactive"], weights=[0.95, 0.05])[0]
 
-    # Hub code references an actual airport when the airports dataset is available.
-    # Large carriers (fleet > 200) get up to 3 hubs; smaller carriers get 1.
-    if airport_iata_codes:
+    # Hub assignment: larger carriers get up to 3 hubs.
+    # hub_iata_codes is kept for the routes generator which builds hub-spoke networks.
+    # hub_airport_id is the UUID FK to the primary hub (for relational joins).
+    hub_airport_id = None
+    hub_iata_codes = []
+
+    if airports:
+        # Build a lookup: iata_code -> airport_id
+        airport_map = {a['iata_code']: a for a in airports if a.get('iata_code')}
+        airport_iata_list = list(airport_map.keys())
+
         num_hubs = 3 if fleet_size > 200 else (2 if fleet_size > 100 else 1)
-        hub_codes = random.sample(airport_iata_codes, min(num_hubs, len(airport_iata_codes)))
-        # Primary hub is stored; all hubs stored for route generation
-        hub_code = hub_codes[0]
-        all_hubs = hub_codes
+        hub_iatas = random.sample(airport_iata_list, min(num_hubs, len(airport_iata_list)))
+        hub_iata_codes = hub_iatas
+
+        # Primary hub UUID FK
+        primary_hub = airport_map.get(hub_iatas[0])
+        hub_airport_id = primary_hub['airport_id'] if primary_hub else None
     else:
-        hub_code = ''.join(random.choices('ABCDEFGHIJKLMNOPQRSTUVWXYZ', k=3))
-        all_hubs = [hub_code]
+        fallback_iata = ''.join(random.choices('ABCDEFGHIJKLMNOPQRSTUVWXYZ', k=3))
+        hub_iata_codes = [fallback_iata]
 
     airline = {
-        "airline_uuid": str(uuid.uuid4()),
-        "fleet_average_age": str(fleet_average_age),
-        "airline_id": str(fake.random_int(min=1000, max=9999)),
-        "callsign": airline_name.upper().split()[0][:8],
-        "hub_code": hub_code,
-        "hub_codes": all_hubs,          # All hubs; used by route generator
+        "airline_id": str(uuid.uuid4()),        # UUID PK
+        "airline_name": airline_name,
         "iata_code": iata_code,
         "icao_code": icao_code,
+        "callsign": airline_name.upper().split()[0][:8],
+        "hub_airport_id": hub_airport_id,       # UUID FK → airports.airport_id (primary hub)
+        "hub_iata_codes": hub_iata_codes,        # Natural keys; used by route generator
         "country_iso2": "US",
-        "date_founded": str(date_founded),
-        "iata_prefix_accounting": str(random.randint(100, 999)),
-        "airline_name": airline_name,
         "country_name": "United States",
-        "fleet_size": str(fleet_size),
+        "date_founded": date_founded,            # int
+        "iata_prefix_accounting": random.randint(100, 999),  # int
+        "fleet_size": fleet_size,               # int
+        "fleet_average_age": fleet_average_age, # float
         "status": status,
         "type": "scheduled",
-        "created_at": datetime.now(timezone.utc).isoformat() + "Z",
-        "data_quality_score": 1.0
+        "created_at": datetime.now(timezone.utc).isoformat(),
     }
 
     airline = inject_faults(airline, "airlines")
@@ -122,8 +131,11 @@ def generate_fake_airline(airport_iata_codes=None):
     return airline
 
 
-def generate_airlines_data(num_records=30, airport_iata_codes=None):
-    """Generate multiple unique airline records. Pass airport_iata_codes to assign real hub codes."""
+def generate_airlines_data(num_records=30, airports=None):
+    """
+    Generate multiple unique airline records.
+    Pass airports (list of airport dicts) to assign real hub_airport_id UUIDs.
+    """
     data = []
     seen_iata = set()
     seen_icao = set()
@@ -134,7 +146,7 @@ def generate_airlines_data(num_records=30, airport_iata_codes=None):
 
     while len(data) < num_records and attempts < max_attempts:
         attempts += 1
-        airline = generate_fake_airline(airport_iata_codes)
+        airline = generate_fake_airline(airports)
 
         if (airline['iata_code'] not in seen_iata and
                 airline['icao_code'] not in seen_icao and
@@ -156,10 +168,10 @@ def generate_airlines_data(num_records=30, airport_iata_codes=None):
             "total": len(data)
         },
         "metadata": {
-            "generated_at": datetime.now(timezone.utc).isoformat() + "Z",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
             "data_quality_version": "2.0",
             "validation_passed": True,
-            "hub_codes_from_airports": airport_iata_codes is not None
+            "hub_ids_from_airports": airports is not None
         },
         "data": data
     }
@@ -184,11 +196,10 @@ if __name__ == "__main__":
             if e.response['Error']['Code'] != 'BucketAlreadyOwnedByYou':
                 raise
 
-        # Load airports so hub codes reference real IATA codes
+        # Load full airport objects so hub codes reference real airport_id UUIDs
         airports = load_json_from_minio(minio_client, bucket_name, airports_prefix)
-        airport_iata_codes = [a['iata_code'] for a in airports if a.get('iata_code')]
 
-        airlines_data = generate_airlines_data(num_records=30, airport_iata_codes=airport_iata_codes)
+        airlines_data = generate_airlines_data(num_records=30, airports=airports)
         file_name = f"{raw_prefix}airlines.json"
 
         minio_client.put_object(
@@ -198,7 +209,7 @@ if __name__ == "__main__":
         )
 
         logging.info(f"Airlines data saved to s3a://{bucket_name}/{file_name}")
-        logging.info(f"Generated {airlines_data['pagination']['count']} airlines with real hub codes")
+        logging.info(f"Generated {airlines_data['pagination']['count']} airlines with hub UUIDs")
 
     except Exception as e:
         logging.error(f"Error generating Airlines: {e}")

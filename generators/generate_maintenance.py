@@ -1,5 +1,6 @@
 import json
 import os
+import uuid
 import random
 import logging
 import boto3
@@ -11,13 +12,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 
 # ---------------------------------------------------------------------------
 # FAA/EASA maintenance check intervals and cost ranges
-# Intervals are in calendar days (simplified from flight-hours based for
-# data generation purposes).
-#
-# A-Check: ~500 flight hours ≈ every 30-60 days of airline ops
-# B-Check: ~3000-6000 hours ≈ every 4-6 months (being phased out in Part 21)
-# C-Check: ~20-24 months
-# D-Check (Overhaul): ~10-12 years
 # ---------------------------------------------------------------------------
 CHECK_SPECS = {
     "A-Check": {
@@ -40,7 +34,7 @@ CHECK_SPECS = {
     },
     "C-Check": {
         "interval_days": (540, 730),
-        "duration_hours": (168, 360),       # 1-2 weeks
+        "duration_hours": (168, 360),
         "cost_range_usd": (500_000, 2_000_000),
         "category": "Heavy Maintenance",
         "technician_count": (20, 60),
@@ -48,8 +42,8 @@ CHECK_SPECS = {
                        "interior overhaul, and corrosion treatment.",
     },
     "D-Check": {
-        "interval_days": (2_920, 4_380),    # 8-12 years
-        "duration_hours": (720, 1_440),     # 1-2 months
+        "interval_days": (2_920, 4_380),
+        "duration_hours": (720, 1_440),
         "cost_range_usd": (3_000_000, 10_000_000),
         "category": "Heavy Overhaul",
         "technician_count": (80, 200),
@@ -57,7 +51,7 @@ CHECK_SPECS = {
                        "inspected, repaired, or replaced. Aircraft stripped to bare metal.",
     },
     "AOG": {
-        "interval_days": None,              # Unscheduled
+        "interval_days": None,
         "duration_hours": (2, 72),
         "cost_range_usd": (5_000, 500_000),
         "category": "Unscheduled / AOG",
@@ -67,7 +61,6 @@ CHECK_SPECS = {
     },
 }
 
-# Parts commonly replaced during each check type (simplified)
 PARTS_BY_CHECK = {
     "A-Check": ["Engine oil filter", "Hydraulic fluid", "Brake wear indicators",
                 "Landing gear lights", "Oxygen masks"],
@@ -82,7 +75,6 @@ PARTS_BY_CHECK = {
                 "Engine bleed valve", "Brake assembly", "Fuel pump"],
 }
 
-# FAA Airworthiness Directives (representative ADs, for realism)
 SAMPLE_ADS = [
     "AD 2023-14-03",
     "AD 2022-08-11",
@@ -106,7 +98,7 @@ class MaintenanceDataQualityValidator:
         warnings = []
 
         required_fields = [
-            "maintenance_id", "registration_number", "check_type",
+            "maintenance_id", "airplane_id", "registration_number", "check_type",
             "scheduled_date", "status",
         ]
         for field in required_fields:
@@ -131,10 +123,6 @@ class MaintenanceDataQualityValidator:
         comp = record.get("completion_date")
         if sched and comp:
             try:
-                # scheduled_date is stored as YYYY-MM-DD (date-only string → naive).
-                # completion_date is a full ISO-8601 timestamp with UTC offset (aware).
-                # Comparing a naive and aware datetime raises TypeError, so normalise
-                # both to plain date objects before comparing.
                 s_date = datetime.fromisoformat(sched).date()
                 c_date = datetime.fromisoformat(comp).date()
                 if c_date < s_date:
@@ -156,7 +144,6 @@ def _maintenance_status(scheduled_date, completion_date):
         return "Scheduled"
     if sched == now:
         return "In Progress"
-    # Past scheduled date with no completion — deferred or in progress
     return random.choices(["In Progress", "Deferred"], weights=[40, 60])[0]
 
 
@@ -175,17 +162,19 @@ def generate_maintenance_records_for_airplane(airplane, start_date=None):
     """
     Generate historical and upcoming maintenance records for a single aircraft.
 
-    Strategy:
-    - Walk backwards from today using check intervals to populate history
-    - Older aircraft get proportionally more AOG events (wear and age)
-    - Each check type generates records covering the aircraft's operational life
+    maintenance_id      : UUID PK
+    maintenance_number  : Human-readable ID (e.g., "MNT-N123AB-0001")
+    airplane_id         : UUID FK → airplanes.airplane_id
+    airline_id          : UUID FK → airlines.airline_id (via airplane)
+    registration_number : Natural key retained for readability
     """
     reg_number = airplane.get("registration_number", "N-UNKNOWN")
-    airline_iata = airplane.get("airline_iata_code", "")
+    airplane_id = airplane.get("airplane_id")            # UUID FK
+    airline_id = airplane.get("airline_id")              # UUID FK (via airplane)
+    airline_iata = airplane.get("airline_iata", "")      # Natural key for readability
     aircraft_type = airplane.get("iata_type", "Boeing 737-800")
     plane_age_years = float(airplane.get("plane_age", 5))
 
-    # Determine operational start (in-service date)
     if start_date is None:
         days_in_service = int(plane_age_years * 365)
         in_service_date = datetime.now(timezone.utc) - timedelta(days=days_in_service)
@@ -200,10 +189,9 @@ def generate_maintenance_records_for_airplane(airplane, start_date=None):
         maintenance_counter += 1
         return f"MNT-{reg_number}-{maintenance_counter:04d}"
 
-    # Generate records for each scheduled check type
     for check_type, spec in CHECK_SPECS.items():
         if check_type == "AOG":
-            continue  # Handled separately below
+            continue
 
         interval_min, interval_max = spec["interval_days"]
         cursor = in_service_date
@@ -216,7 +204,6 @@ def generate_maintenance_records_for_airplane(airplane, start_date=None):
             scheduled_date_str = scheduled_dt.date().isoformat()
             now = datetime.now(timezone.utc)
 
-            # Completion: only for past checks
             completion_date_str = None
             if scheduled_dt < now - timedelta(hours=1):
                 dur_min, dur_max = spec["duration_hours"]
@@ -224,10 +211,7 @@ def generate_maintenance_records_for_airplane(airplane, start_date=None):
                 completion_dt = scheduled_dt + timedelta(hours=duration_hours)
                 completion_date_str = completion_dt.isoformat()
 
-            status = _maintenance_status(
-                scheduled_date_str,
-                completion_date_str,
-            )
+            status = _maintenance_status(scheduled_date_str, completion_date_str)
 
             cost_min, cost_max = spec["cost_range_usd"]
             cost = round(random.uniform(cost_min, cost_max), 2)
@@ -235,11 +219,9 @@ def generate_maintenance_records_for_airplane(airplane, start_date=None):
             tech_min, tech_max = spec["technician_count"]
             tech_count = random.randint(tech_min, tech_max)
 
-            # Parts replaced: 2-5 items from the check's typical parts list
             part_pool = PARTS_BY_CHECK[check_type]
             parts = random.sample(part_pool, min(len(part_pool), random.randint(2, 4)))
 
-            # FAA AD compliance: only some C/D checks reference an AD
             ad_ref = None
             if check_type in ("C-Check", "D-Check") and random.random() < 0.30:
                 ad_ref = random.choice(SAMPLE_ADS)
@@ -247,10 +229,17 @@ def generate_maintenance_records_for_airplane(airplane, start_date=None):
             next_due = _next_due_date(check_type, completion_date_str)
 
             record = {
-                "maintenance_id": next_id(),
+                "maintenance_id": str(uuid.uuid4()),        # UUID PK
+                "maintenance_number": next_id(),             # Human-readable (MNT-N123AB-0001)
+
+                # Dimension FKs
+                "airplane_id": airplane_id,                 # UUID FK → airplanes.airplane_id
+                "airline_id": airline_id,                   # UUID FK → airlines.airline_id
+
+                # Natural keys (retained for readability)
                 "registration_number": reg_number,
                 "airline_iata": airline_iata,
-                "aircraft_type": aircraft_type,
+
                 "check_type": check_type,
                 "maintenance_category": spec["category"],
                 "scheduled_date": scheduled_date_str,
@@ -268,13 +257,11 @@ def generate_maintenance_records_for_airplane(airplane, start_date=None):
                 "airworthiness_directive": ad_ref,
                 "next_due_date": next_due,
                 "created_at": datetime.now(timezone.utc).isoformat(),
-                "data_quality_version": "2.0",
             }
             record = inject_faults(record, "maintenance")
             records.append(record)
 
     # AOG events: frequency correlated with aircraft age
-    # Older aircraft (>8 yrs) average ~3 AOG/year; newer (<3 yrs) ~0.5 AOG/year
     if plane_age_years >= 8:
         aog_rate_per_year = random.uniform(2.0, 4.0)
     elif plane_age_years >= 5:
@@ -288,12 +275,11 @@ def generate_maintenance_records_for_airplane(airplane, start_date=None):
 
     spec_aog = CHECK_SPECS["AOG"]
     for _ in range(total_aog):
-        # Random point in aircraft's operational history
         rand_days = random.randint(0, int(plane_age_years * 365))
         event_dt = in_service_date + timedelta(days=rand_days)
 
         if event_dt >= datetime.now(timezone.utc):
-            continue  # Skip future AOG events
+            continue
 
         dur_min, dur_max = spec_aog["duration_hours"]
         duration_hours = random.uniform(dur_min, dur_max)
@@ -305,10 +291,15 @@ def generate_maintenance_records_for_airplane(airplane, start_date=None):
         tech_min, tech_max = spec_aog["technician_count"]
 
         record = {
-            "maintenance_id": next_id(),
+            "maintenance_id": str(uuid.uuid4()),            # UUID PK
+            "maintenance_number": next_id(),                 # Human-readable
+
+            "airplane_id": airplane_id,                     # UUID FK → airplanes
+            "airline_id": airline_id,                       # UUID FK → airlines
+
             "registration_number": reg_number,
             "airline_iata": airline_iata,
-            "aircraft_type": aircraft_type,
+
             "check_type": "AOG",
             "maintenance_category": spec_aog["category"],
             "scheduled_date": event_dt.date().isoformat(),
@@ -326,7 +317,6 @@ def generate_maintenance_records_for_airplane(airplane, start_date=None):
             "airworthiness_directive": None,
             "next_due_date": None,
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "data_quality_version": "2.0",
         }
         record = inject_faults(record, "maintenance")
         records.append(record)
@@ -335,10 +325,7 @@ def generate_maintenance_records_for_airplane(airplane, start_date=None):
 
 
 def generate_maintenance_data(airplanes):
-    """
-    Generate maintenance records for the entire airplane fleet.
-    Returns standard envelope with pagination, metadata, and data.
-    """
+    """Generate maintenance records for the entire airplane fleet."""
     all_records = []
     validation_errors = 0
     validation_warnings = 0
@@ -350,7 +337,7 @@ def generate_maintenance_data(airplanes):
             if errors:
                 validation_errors += len(errors)
                 logging.warning(f"Maintenance validation errors for "
-                                f"{rec.get('maintenance_id')}: {errors}")
+                                f"{rec.get('maintenance_number')}: {errors}")
                 continue
             if warnings:
                 validation_warnings += len(warnings)
@@ -425,7 +412,6 @@ if __name__ == "__main__":
             f"AOG events: {maintenance_data['metadata']['aog_events']}, "
             f"Total cost: ${maintenance_data['metadata']['total_maintenance_cost_usd']:,.2f}"
         )
-        logging.info(f"Check distribution: {maintenance_data['metadata']['check_type_distribution']}")
 
     except Exception as e:
         logging.error(f"Error generating maintenance records: {e}")

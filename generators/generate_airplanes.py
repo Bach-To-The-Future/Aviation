@@ -36,6 +36,31 @@ AIRCRAFT_MODELS = {
     "ATR 72": {"engines": 2, "type": "TURBOPROP", "manufacturer": "ATR", "typical_age": (0, 25), "class": ["Passenger"]},
 }
 
+# Mapping from AIRCRAFT_MODELS key → list of (IATA_code, relative_weight) tuples.
+# Multi-variant families emit different codes with realistic production share weights,
+# so downstream lookup tables (fuel burn rates, seat capacities) are actually exercised.
+IATA_TYPE_CODES = {
+    "Boeing 737":        [("B737", 20), ("B738", 60), ("B739", 20)],  # -700 / -800 / -900
+    "Boeing 747":        [("B747", 60), ("B748", 40)],                # -400 / -8
+    "Boeing 757":        [("B757", 100)],
+    "Boeing 767":        [("B767", 100)],
+    "Boeing 777":        [("B772", 50), ("B773", 30), ("B777", 20)],  # -200ER / -300ER / base
+    "Boeing 787":        [("B788", 60), ("B789", 40)],                # Dreamliner -8 / -9
+    "Airbus A220":       [("BCS1", 100)],
+    "Airbus A319":       [("A319", 100)],
+    "Airbus A320":       [("A320", 100)],
+    "Airbus A321":       [("A321", 100)],
+    "Airbus A330":       [("A332", 70), ("A333", 30)],                # -200 / -300
+    "Airbus A340":       [("A346", 100)],
+    "Airbus A350":       [("A359", 100)],
+    "Airbus A380":       [("A388", 100)],
+    "Embraer E170":      [("E170", 100)],
+    "Embraer E190":      [("E190", 100)],
+    "Bombardier CRJ700": [("CRJ", 60), ("CR9", 40)],                  # CRJ-700 / CRJ-900
+    "Bombardier Q400":   [("DH8", 100)],
+    "ATR 72":            [("AT72", 100)],
+}
+
 
 class AirplaneDataQualityValidator:
     """Validates airplane data quality across 6 dimensions"""
@@ -45,7 +70,7 @@ class AirplaneDataQualityValidator:
         errors = []
         warnings = []
 
-        required_fields = ['airplane_uuid', 'airplane_id', 'model_code', 'registration_number',
+        required_fields = ['airplane_id', 'model_code', 'registration_number',
                            'engines_count', 'engines_type', 'plane_age', 'plane_status']
         for field in required_fields:
             if not airplane.get(field):
@@ -103,10 +128,24 @@ class AirplaneDataQualityValidator:
         return errors, warnings
 
 
+def _pick_iata_variant(model_name: str) -> str:
+    """
+    Pick a specific IATA equipment type code for the given model family,
+    weighted by real-world production share.
+    e.g. "Boeing 737" → "B738" (60% of 737s are -800 variants).
+    """
+    variants = IATA_TYPE_CODES.get(model_name)
+    if not variants:
+        return "B737"
+    codes   = [c for c, _ in variants]
+    weights = [w for _, w in variants]
+    return random.choices(codes, weights=weights)[0]
+
+
 def generate_fake_airplane(airline=None):
     """
     Generate a single fake airplane linked to a specific airline when provided.
-    Linking aircraft to airlines enables correct fleet-to-airline joins in downstream analytics.
+    airline_id (UUID FK) enables correct fleet-to-airline joins in downstream analytics.
     """
     model_name = random.choice(list(AIRCRAFT_MODELS.keys()))
     model_specs = AIRCRAFT_MODELS[model_name]
@@ -125,7 +164,7 @@ def generate_fake_airplane(airline=None):
     registration_number = "N" + str(random.randint(100, 999)) + \
                           ''.join(random.choices('ABCDEFGHIJKLMNOPQRSTUVWXYZ', k=2))
 
-    engines_count = str(model_specs['engines'])
+    engines_count = model_specs['engines']   # int (not str)
     engines_type = model_specs['type']
     plane_class = random.choice(model_specs['class'])
 
@@ -140,25 +179,25 @@ def generate_fake_airplane(airline=None):
 
     # Link to a real airline when provided
     if airline:
-        airline_iata_code = airline.get('iata_code', '')
-        airline_icao_code = airline.get('icao_code', '')
+        airline_id = airline.get('airline_id', '')        # UUID FK
+        airline_iata = airline.get('iata_code', '')
         plane_owner = airline.get('airline_name', fake.company())
     else:
-        airline_iata_code = ''.join(random.choices('ABCDEFGHIJKLMNOPQRSTUVWXYZ', k=2))
-        airline_icao_code = None
+        airline_id = None
+        airline_iata = ''.join(random.choices('ABCDEFGHIJKLMNOPQRSTUVWXYZ', k=2))
         plane_owner = fake.company() + " " + random.choice(["Leasing", "Aviation", "Airlines"])
 
     airplane = {
-        "airplane_uuid": str(uuid.uuid4()),
-        "airplane_id": str(fake.random_int(min=10000, max=99999)),
+        "airplane_id": str(uuid.uuid4()),               # UUID PK
+        "airline_id": airline_id,                        # UUID FK → airlines.airline_id
+        "airline_iata": airline_iata,                    # Natural key (readability)
+        "aircraft_type_iata": _pick_iata_variant(model_name),           # e.g. "B738", "A332"
         "iata_type": f"{model_name}-{series_num}",
-        "airline_iata_code": airline_iata_code,
-        "airline_icao_code": airline_icao_code,
         "iata_code_long": manufacturer[0] + str(random.randint(700, 999)) + str(random.randint(1, 9)),
         "iata_code_short": str(random.randint(700, 999)),
         "construction_number": str(random.randint(10000, 99999)),
         "delivery_date": delivery_date.isoformat(),
-        "engines_count": engines_count,
+        "engines_count": engines_count,                  # int
         "engines_type": engines_type,
         "first_flight_date": first_flight_date.isoformat(),
         "icao_code_hex": ''.join(random.choices('ABCDEF0123456789', k=6)),
@@ -166,7 +205,7 @@ def generate_fake_airplane(airline=None):
         "model_code": f"{model_name}-{series_num}",
         "registration_number": registration_number,
         "test_registration_number": None,
-        "plane_age": str(plane_age),
+        "plane_age": plane_age,                          # int
         "plane_class": plane_class,
         "model_name": model_number,
         "plane_owner": plane_owner,
@@ -177,7 +216,6 @@ def generate_fake_airplane(airline=None):
         "rollout_date": rollout_date.isoformat(),
         "manufacturer": manufacturer,
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "data_quality_version": "2.0"
     }
 
     airplane = inject_faults(airplane, "airplanes")
@@ -193,8 +231,7 @@ def generate_fake_airplane(airline=None):
 def generate_airplanes_data(num_records=100, airlines=None):
     """
     Generate airplane records distributed proportionally across airlines.
-    Each aircraft is linked to a specific airline via airline_iata_code,
-    enabling correct fleet-per-airline queries.
+    Each aircraft is linked via airline_id UUID FK for correct fleet-per-airline queries.
     """
     data = []
     seen_registration = set()
@@ -207,7 +244,6 @@ def generate_airplanes_data(num_records=100, airlines=None):
         active_airlines = [a for a in airlines if a.get('status') == 'active']
         for a in active_airlines:
             fleet_size = int(a.get('fleet_size', 50))
-            # Each airline gets at least 1 slot; large carriers get proportionally more
             slots = max(1, fleet_size // 50)
             airline_pool.extend([a] * slots)
         if not airline_pool:
@@ -243,10 +279,9 @@ def generate_airplanes_data(num_records=100, airlines=None):
 
     quality_score = max(0, 1.0 - (total_errors * 0.1 + total_warnings * 0.02))
 
-    # Fleet breakdown per airline
     fleet_by_airline = {}
     for ap in data:
-        iata = ap.get('airline_iata_code', 'UNKNOWN')
+        iata = ap.get('airline_iata', 'UNKNOWN')
         fleet_by_airline[iata] = fleet_by_airline.get(iata, 0) + 1
 
     return {

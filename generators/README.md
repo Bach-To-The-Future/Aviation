@@ -3,21 +3,24 @@
 Synthetic aviation data platform for Apache Airflow + Kafka + MinIO.
 Fourteen generators produce highly realistic aviation records covering the full passenger and operations lifecycle — from airport infrastructure through bookings, flights, crew rostering, in-flight transactions, maintenance, and fuel consumption. Two always-on streaming producers continuously push weather observations and live flight status events to Kafka.
 
+The data model is designed for **OLTP normalization** (3NF): surrogate UUID primary keys on every entity, UUID foreign keys between all related entities, flat record structures (no nested JSON objects), and no redundant derived columns in fact tables. This enables straightforward star schema transformation for analytical workloads.
+
 ---
 
 ## Table of Contents
 
 1. [System Architecture](#1-system-architecture)
 2. [Infrastructure Stack](#2-infrastructure-stack)
-3. [Generator Pipeline](#3-generator-pipeline)
-4. [Airflow DAG Orchestration](#4-airflow-dag-orchestration)
-5. [MinIO Data Layout](#5-minio-data-layout)
-6. [Streaming Architecture](#6-streaming-architecture)
-7. [Entity-Relationship Diagram](#7-entity-relationship-diagram)
-8. [Generator Reference](#8-generator-reference)
-9. [Realism Features](#9-realism-features)
-10. [Data Quality Framework](#10-data-quality-framework)
-11. [Data Dictionary](#11-data-dictionary)
+3. [Data Model Design](#3-data-model-design)
+4. [Generator Pipeline](#4-generator-pipeline)
+5. [Airflow DAG Orchestration](#5-airflow-dag-orchestration)
+6. [MinIO Data Layout](#6-minio-data-layout)
+7. [Streaming Architecture](#7-streaming-architecture)
+8. [Entity-Relationship Diagram](#8-entity-relationship-diagram)
+9. [Generator Reference](#9-generator-reference)
+10. [Realism Features](#10-realism-features)
+11. [Data Quality Framework](#11-data-quality-framework)
+12. [Data Dictionary](#12-data-dictionary)
 
 ---
 
@@ -35,7 +38,7 @@ Fourteen generators produce highly realistic aviation records covering the full 
 │  │         → airplanes      │   │       → flights                  │     │
 │  │              → routes    │   │           → crews                │     │
 │  │         → employees      │   │           → transactions         │     │
-│  │              → services  │   │               → complaints       │     │
+│  │         → services       │   │               → complaints       │     │
 │  │         → maintenance    │   │           → bookings             │     │
 │  └──────────────────────────┘   │           → fuel_logs            │     │
 │                                 └──────────────────────────────────┘     │
@@ -87,7 +90,44 @@ All services run via Docker Compose on the `aviation_network` bridge network. Ai
 
 ---
 
-## 3. Generator Pipeline
+## 3. Data Model Design
+
+The data model follows **OLTP normalization principles** to enable star schema transformation for analytics.
+
+### Key Design Decisions
+
+| Principle | Implementation |
+|-----------|---------------|
+| **Surrogate UUID PKs** | Every entity has a `*_id UUID` primary key (e.g., `flight_id`, `airplane_id`, `airline_id`) |
+| **UUID foreign keys** | All cross-entity references use UUID FKs, not natural keys. E.g., `flights.airline_id → airlines.airline_id` |
+| **Natural keys retained** | IATA codes (e.g., `airline_iata`, `origin_iata`) kept alongside UUID FKs for readability and debugging, but are **not** the join key |
+| **Flat records** | No nested JSON objects. All dimension attributes are top-level fields (e.g., `departure_scheduled_utc`, not `departure.scheduled`) |
+| **No derived columns in facts** | Fact tables do not store values derivable by joining to dimensions (e.g., `bookings` does not store `flight_date`, `airline_iata`, `distance_km`, `aircraft_capacity`) |
+| **Snapshot facts** | Exception: values that can change over time are stored as snapshots at event time. E.g., `complaints.departure_delay_min`, `fuel_logs.departure_airport_type` |
+| **Proper native types** | Numbers stored as numbers — `latitude` (float), `fleet_size` (int), `plane_age` (int) — not as strings |
+| **Human-readable IDs** | Where a UUID PK replaces a composite or sequential ID, a separate `*_number` field preserves the human-readable form (e.g., `maintenance_number = "MNT-N12345-0001"`, `employee_number = "E10042"`) |
+
+### Entity Hierarchy
+
+```
+Dimension layer (loaded once):
+  airports → airlines → airplanes → routes
+                      → employees
+                      → maintenance
+  services (independent)
+
+Fact layer (generated hourly):
+  flights (FK: route_id, airline_id, airplane_id, origin_airport_id, dest_airport_id)
+    ├── crews         (FK: flight_id, employee_id, airline_id)
+    ├── bookings      (FK: flight_id)
+    ├── transactions  (FK: flight_id, service_id)
+    │     └── complaints (FK: flight_id, linked_transaction_id)
+    └── fuel_logs     (FK: flight_id, airplane_id)
+```
+
+---
+
+## 4. Generator Pipeline
 
 Generators split into two tiers that must run in order.
 
@@ -98,11 +138,10 @@ Reference/master data that fact generators depend on.
 ```
 generate_airports   ──► generate_airlines ──► generate_airplanes ──► generate_routes
                                           │
-                                          └──► generate_employees
-                                                    │
-                                                    └──► generate_services
+                                          ├──► generate_employees
+                                          └──► generate_maintenance (via airplanes)
 
-generate_airplanes ──► generate_maintenance
+generate_services   (independent)
 ```
 
 ### Tier 2 — Fact Generators (`aviation_fact_generators`, runs hourly)
@@ -124,7 +163,7 @@ generate_flights (reads routes + airplanes)
 
 ---
 
-## 4. Airflow DAG Orchestration
+## 5. Airflow DAG Orchestration
 
 ### `aviation_dim_loader` (schedule: `@once`)
 
@@ -138,8 +177,8 @@ load_airports
                │         └──► load_maintenance
                │
                └──► load_employees
-                         │
-                         └──► load_services (independent)
+
+load_services  (independent)
 ```
 
 ### `aviation_fact_generators` (schedule: `0 * * * *`)
@@ -157,7 +196,7 @@ XCom is used to pass MinIO object keys between dependent tasks — downstream ta
 
 ---
 
-## 5. MinIO Data Layout
+## 6. MinIO Data Layout
 
 Bucket: `aviation-data`
 
@@ -200,9 +239,11 @@ Every JSON file follows a standard envelope:
 }
 ```
 
+> The `data_quality_version` field appears only in the envelope `metadata` block, not in individual records.
+
 ---
 
-## 6. Streaming Architecture
+## 7. Streaming Architecture
 
 Two Docker containers run perpetually alongside Airflow, streaming data in real time.
 
@@ -244,52 +285,54 @@ Cruise altitude scales with route distance: `min(41,000, max(18,000, distance_km
 
 ---
 
-## 7. Entity-Relationship Diagram
+## 8. Entity-Relationship Diagram
+
+All relationships use **UUID foreign keys**. IATA natural keys are retained as additional fields for readability but are not join columns.
 
 ```mermaid
 erDiagram
 
     AIRPORTS {
-        string airport_id PK
-        string iata_code UK
-        string icao_code UK
+        uuid   airport_id       PK
+        string iata_code        UK
+        string icao_code        UK
         string airport_name
         float  latitude
         float  longitude
         int    elevation_ft
-        string timezone
         int    gmt_offset
+        string timezone
         string state_code
         string region
         string climate_zone
     }
 
     AIRLINES {
-        string airline_uuid PK
-        string iata_code UK
-        string icao_code UK
+        uuid   airline_id       PK
+        string iata_code        UK
+        string icao_code        UK
         string airline_name
-        string hub_code FK
-        array  hub_codes
+        uuid   hub_airport_id   FK
+        array  hub_iata_codes
         int    fleet_size
         float  fleet_average_age
+        int    date_founded
         string status
     }
 
     AIRPLANES {
-        string airplane_uuid PK
-        string registration_number UK
+        uuid   airplane_id          PK
+        string registration_number  UK
+        uuid   airline_id           FK
+        string airline_iata
         string iata_type
-        string airline_iata_code FK
         int    engines_count
-        string engines_type
         int    plane_age
         string plane_status
-        date   delivery_date
     }
 
     SERVICES {
-        string service_id PK
+        string service_id    PK
         string service_name
         float  base_price_usd
         string category
@@ -297,206 +340,210 @@ erDiagram
     }
 
     EMPLOYEES {
-        string employee_id PK
+        uuid   employee_id       PK
+        string employee_number   UK
         string name
         string role
-        string iata FK
-        string base_airport FK
-        int    seniority_number
-        int    annual_salary_usd
+        uuid   airline_id        FK
+        string airline_iata
+        uuid   base_airport_id   FK
+        string base_airport_iata
         int    experience_years
         string status
     }
 
     ROUTES {
-        string route_id PK
-        string departure_iata FK
-        string arrival_iata FK
-        string airline_iata FK
+        uuid   route_id          PK
+        uuid   origin_airport_id FK
+        uuid   dest_airport_id   FK
+        uuid   airline_id        FK
+        string departure_iata
+        string arrival_iata
+        string airline_iata
+        string flight_iata
         float  distance_km
         float  estimated_duration_hours
-        int    daily_frequency
-        string route_type
-        bool   is_hub_route
+        float  origin_latitude
+        float  origin_longitude
+        float  dest_latitude
+        float  dest_longitude
+    }
+
+    MAINTENANCE {
+        uuid   maintenance_id     PK
+        string maintenance_number UK
+        uuid   airplane_id        FK
+        uuid   airline_id         FK
+        string registration_number
+        string airline_iata
+        string check_type
+        date   scheduled_date
+        float  cost_usd
+        string status
     }
 
     FLIGHTS {
-        string flight_iata PK
+        uuid   flight_id          PK
+        uuid   route_id           FK
+        uuid   airline_id         FK
+        uuid   airplane_id        FK
+        uuid   origin_airport_id  FK
+        uuid   dest_airport_id    FK
+        string flight_iata        UK
         string flight_date
         string flight_status
-        string departure_iata FK
-        string arrival_iata FK
-        string airline_iata FK
-        string registration FK
-        string route_id FK
+        string origin_iata
+        string dest_iata
+        string registration_number
+        string aircraft_type_iata
+        datetime departure_scheduled_utc
+        datetime arrival_scheduled_utc
         int    departure_delay_min
         int    arrival_delay_min
     }
 
     WEATHER {
-        string observation_id PK
-        string airport_iata FK
+        string   observation_id  PK
+        string   airport_iata    FK
         datetime observation_time
-        float  temperature_c
-        float  wind_speed_kts
-        string flight_category
-        string raw_ob
+        float    temperature_c
+        float    wind_speed_kts
+        string   flight_category
+        string   raw_ob
     }
 
     CREWS {
-        string roster_id PK
-        string crew_id FK
-        string flight_iata FK
-        string departure_airport FK
-        string arrival_airport FK
-        string role
+        uuid   roster_id    PK
+        uuid   employee_id  FK
+        uuid   flight_id    FK
+        uuid   airline_id   FK
+        string flight_iata
+        string flight_date
         datetime duty_start_time
         datetime duty_end_time
         string status
+        bool   base_airport_match
     }
 
     BOOKINGS {
-        string booking_id PK
-        string pnr
-        string customer_id
-        string flight_iata FK
-        string airline_iata FK
+        uuid   booking_id   PK
+        uuid   flight_id    FK
+        uuid   customer_id
+        string flight_iata
+        string pnr          UK
         string cabin_class
         string fare_class
-        string seat_number
         float  total_fare_usd
         int    days_before_flight
         string status
-        string loyalty_number
     }
 
     TRANSACTIONS {
-        string transaction_id PK
-        string customer_id
-        string flight_iata FK
-        string airline_iata FK
-        string service_id FK
-        float  total_price_usd
-        string payment_method
+        uuid     transaction_id   PK
+        uuid     flight_id        FK
+        uuid     customer_id
+        string   flight_iata
+        string   service_id       FK
+        int      quantity
+        float    total_price_usd
         datetime transaction_time
+        string   payment_method
     }
 
     COMPLAINTS {
-        string complaint_id PK
-        string customer_id
-        string flight_iata FK
-        string airline_iata FK
-        string linked_transaction_id FK
+        uuid   complaint_id          PK
+        uuid   flight_id             FK
+        uuid   customer_id
+        string flight_iata
+        uuid   linked_transaction_id FK
         string issue_type
         string severity
         string status
         bool   refund_requested
-    }
-
-    MAINTENANCE {
-        string maintenance_id PK
-        string registration_number FK
-        string airline_iata FK
-        string check_type
-        date   scheduled_date
-        float  cost_usd
-        string status
-        string airworthiness_directive
+        int    departure_delay_min
+        string flight_status_at_time
     }
 
     FUEL_LOGS {
-        string fuel_log_id PK
-        string flight_iata FK
-        string registration_number FK
-        string airline_iata FK
-        string departure_iata FK
-        string arrival_iata FK
+        uuid   fuel_log_id    PK
+        uuid   flight_id      FK
+        uuid   airplane_id    FK
+        string flight_iata
+        string registration_number
         float  planned_trip_fuel_kg
         float  actual_trip_fuel_kg
         float  uplift_fuel_kg
         float  fuel_cost_usd
+        string departure_airport_type
+        bool   is_international
     }
 
-    AIRPORTS ||--o{ AIRLINES       : "hub_code"
-    AIRPORTS ||--o{ EMPLOYEES      : "base_airport"
-    AIRPORTS ||--o{ ROUTES         : "departure_iata"
-    AIRPORTS ||--o{ ROUTES         : "arrival_iata"
-    AIRPORTS ||--o{ FLIGHTS        : "departure_iata"
-    AIRPORTS ||--o{ FLIGHTS        : "arrival_iata"
+    AIRPORTS ||--o{ AIRLINES       : "hub_airport_id"
+    AIRPORTS ||--o{ EMPLOYEES      : "base_airport_id"
+    AIRPORTS ||--o{ ROUTES         : "origin_airport_id"
+    AIRPORTS ||--o{ ROUTES         : "dest_airport_id"
+    AIRPORTS ||--o{ FLIGHTS        : "origin_airport_id"
+    AIRPORTS ||--o{ FLIGHTS        : "dest_airport_id"
     AIRPORTS ||--o{ WEATHER        : "airport_iata"
-    AIRPORTS ||--o{ CREWS          : "departure_airport"
-    AIRPORTS ||--o{ CREWS          : "arrival_airport"
-    AIRPORTS ||--o{ FUEL_LOGS      : "departure_iata"
-    AIRPORTS ||--o{ FUEL_LOGS      : "arrival_iata"
 
-    AIRLINES ||--o{ AIRPLANES      : "airline_iata_code"
-    AIRLINES ||--o{ EMPLOYEES      : "iata"
-    AIRLINES ||--o{ ROUTES         : "airline_iata"
-    AIRLINES ||--o{ FLIGHTS        : "airline_iata"
-    AIRLINES ||--o{ BOOKINGS       : "airline_iata"
-    AIRLINES ||--o{ TRANSACTIONS   : "airline_iata"
-    AIRLINES ||--o{ COMPLAINTS     : "airline_iata"
-    AIRLINES ||--o{ MAINTENANCE    : "airline_iata"
-    AIRLINES ||--o{ FUEL_LOGS      : "airline_iata"
-    AIRLINES ||--o{ CREWS          : "airline"
+    AIRLINES ||--o{ AIRPLANES      : "airline_id"
+    AIRLINES ||--o{ EMPLOYEES      : "airline_id"
+    AIRLINES ||--o{ ROUTES         : "airline_id"
+    AIRLINES ||--o{ FLIGHTS        : "airline_id"
+    AIRLINES ||--o{ MAINTENANCE    : "airline_id"
+    AIRLINES ||--o{ CREWS          : "airline_id"
 
-    AIRPLANES ||--o{ FLIGHTS       : "registration"
-    AIRPLANES ||--o{ MAINTENANCE   : "registration_number"
-    AIRPLANES ||--o{ FUEL_LOGS     : "registration_number"
+    AIRPLANES ||--o{ FLIGHTS       : "airplane_id"
+    AIRPLANES ||--o{ MAINTENANCE   : "airplane_id"
+    AIRPLANES ||--o{ FUEL_LOGS     : "airplane_id"
 
     ROUTES    ||--o{ FLIGHTS       : "route_id"
 
-    EMPLOYEES ||--o{ CREWS         : "crew_id"
+    EMPLOYEES ||--o{ CREWS         : "employee_id"
 
     SERVICES  ||--o{ TRANSACTIONS  : "service_id"
 
-    FLIGHTS   ||--o{ CREWS         : "flight_iata"
-    FLIGHTS   ||--o{ BOOKINGS      : "flight_iata"
-    FLIGHTS   ||--o{ TRANSACTIONS  : "flight_iata"
-    FLIGHTS   ||--o{ COMPLAINTS    : "flight_iata"
-    FLIGHTS   ||--o{ FUEL_LOGS     : "flight_iata"
+    FLIGHTS   ||--o{ CREWS         : "flight_id"
+    FLIGHTS   ||--o{ BOOKINGS      : "flight_id"
+    FLIGHTS   ||--o{ TRANSACTIONS  : "flight_id"
+    FLIGHTS   ||--o{ COMPLAINTS    : "flight_id"
+    FLIGHTS   ||--o{ FUEL_LOGS     : "flight_id"
 
     TRANSACTIONS ||--o{ COMPLAINTS : "linked_transaction_id"
 ```
 
-### Simplified Relationship Overview (ASCII fallback)
+### Simplified Relationship Overview (ASCII)
 
 ```
-AIRPORTS ──────────────────────────────────────────────────────┐
-   │                                                           │
-   ├──► AIRLINES ──────────────────────────────────────────┐  │
-   │        │                                              │  │
-   │        ├──► AIRPLANES ─────────────────────────────┐ │  │
-   │        │        │                                  │ │  │
-   │        │        ├──► MAINTENANCE                   │ │  │
-   │        │        └──► FUEL_LOGS ◄───────────────────┼─┼──┘
-   │        │                                           │ │
-   │        ├──► EMPLOYEES ──► CREWS ◄──────────────────┼─┘
-   │        │                                           │
-   │        └──► ROUTES ──► FLIGHTS ◄──────────────────-┘
-   │                            │
-   │                            ├──► CREWS
-   ├──► WEATHER                 ├──► BOOKINGS
-   └──────────────────────────► │──► TRANSACTIONS ──► COMPLAINTS
-                                └──► FUEL_LOGS
-
-SERVICES ──────────────────────────────► TRANSACTIONS
+AIRPORTS ──(hub_airport_id)──► AIRLINES ──(airline_id)──► AIRPLANES ──► FLIGHTS
+   │                               │                           │              │
+   │                               │                           ├──► MAINTENANCE
+   │                               └──(airline_id)──► EMPLOYEES──► CREWS ◄───┤
+   │                                                                          │
+   ├──(origin/dest airport_id)────────────────────────────────────────────────┤
+   │                                                                          │
+   └──► WEATHER                                                    ROUTES ───►┤
+                                                                              │
+SERVICES ──(service_id)──► TRANSACTIONS ──────────────────────────────────────┤
+                                 └──► COMPLAINTS ◄────────────────────────────┤
+FUEL_LOGS ◄──(flight_id + airplane_id) ───────────────────────────────────────┘
+BOOKINGS  ◄──(flight_id) ─────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 8. Generator Reference
+## 9. Generator Reference
 
 ### Airflow-Managed Generators (batch, run inside Airflow container)
 
-| Generator | Function | Reads From | Writes To | Approx Records |
-|-----------|----------|------------|-----------|----------------|
+| Generator | Entry Function | Reads From | Writes To | Approx Records |
+|-----------|---------------|------------|-----------|----------------|
 | `generate_airports.py` | `generate_airports_data(num_records=40)` | — | `raw/airports/` | 40 |
-| `generate_airlines.py` | `generate_airlines_data(num_records=30, airport_iata_codes)` | airports | `raw/airlines/` | 30 |
-| `generate_airplanes.py` | `generate_airplanes_data(num_records=100, airlines)` | airlines | `raw/airplanes/` | 100 |
+| `generate_airlines.py` | `generate_airlines_data(num_records=30, airports=None)` | airports | `raw/airlines/` | 30 |
+| `generate_airplanes.py` | `generate_airplanes_data(num_records=100, airlines=None)` | airlines | `raw/airplanes/` | 100 |
 | `generate_services.py` | `generate_services_data()` | — | `raw/services/` | 30 |
 | `generate_routes.py` | `generate_hub_spoke_routes(airports, airlines)` | airports, airlines | `raw/routes/` | 300–600 |
-| `generate_employees.py` | `generate_employees_data(airlines, num_per_airline=40)` | airlines, airports | `raw/employees/` | 1,200 |
+| `generate_employees.py` | `generate_employees_data(airlines, num_per_airline=40)` | airlines | `raw/employees/` | 1,200 |
 | `generate_maintenance.py` | `generate_maintenance_data(airplanes)` | airplanes | `raw/maintenance/` | 2,000–8,000 |
 | `generate_flights.py` | `generate_flights_data(routes, airplanes, num_records=10)` | routes, airplanes | `raw/flights/` | 10/run |
 | `generate_crews.py` | `generate_crew_data(flights, employees)` | flights, employees | `raw/crews/` | 4–12/flight |
@@ -514,7 +561,7 @@ SERVICES ───────────────────────�
 
 ---
 
-## 9. Realism Features
+## 10. Realism Features
 
 ### Routing — Hub-Spoke Network
 Airlines are assigned 1–3 hub airports proportional to fleet size (large carriers >200 aircraft get 3 hubs). Routes are only generated between hubs and spokes — not all-pairs — matching real network topology. Route frequency scales with distance: 4–8 daily flights for <300 km, 1–2 for >4,000 km.
@@ -536,6 +583,7 @@ Aircraft make up 30–70% of the departure delay en route (realistic airborne re
 - Minimum 10-hour rest between duty periods enforced via per-employee duty end tracking
 - Long-haul flights (>8 hours) require augmented crew: 2 Captains + 2 First Officers
 - Crew assigned in base-airport preference order to reflect realistic scheduling
+- Crew matched to flights via `airline_id` UUID FK (not airline name string)
 
 ### Weather — METAR Format
 - 5 climate zone profiles: mediterranean, tropical, humid_continental, subtropical, humid_subtropical
@@ -587,7 +635,7 @@ AOG event rate scales with aircraft age: 0.1–0.4/year for new aircraft, 2–4/
 
 ---
 
-## 10. Data Quality Framework
+## 11. Data Quality Framework
 
 Every generator includes an inline validator that checks records before they are saved. The output envelope's `metadata.quality_score` field indicates batch quality (1.0 = perfect):
 
@@ -598,15 +646,15 @@ quality_score = 1.0 - (validation_errors × 0.10 + validation_warnings × 0.02)
 Common validation checks:
 - Required fields present and non-null
 - UUIDs are valid v4 format
-- Foreign key codes are non-empty strings
+- UUID foreign keys are non-null for required relationships
 - Numeric ranges are physically plausible (e.g., fuel burn 1.5–25 kg/km)
 - Date ordering (completion_date ≥ scheduled_date)
 - Status values within defined enumerations
 
-Records that fail validation are dropped and counted in `validation_errors`.
+Records that fail validation are dropped and counted in `validation_errors`. Fault injection is controlled by the `FAULT_RATE` environment variable (default 5%).
 
 ---
 
-## 11. Data Dictionary
+## 12. Data Dictionary
 
 See **[DATA_DICTIONARY.md](DATA_DICTIONARY.md)** for a complete field-by-field reference for all 14 batch entities and the `flight-status` streaming event schema.

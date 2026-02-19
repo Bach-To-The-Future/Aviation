@@ -213,13 +213,10 @@ def generate_services_data():
             "base_price_usd": base_price,
             "description": svc_def['description'],
             "category": svc_def['category'],
-            # COMPLETENESS: Additional metadata
             "currency": "USD",
             "taxable": base_price > 0,
             "availability": random.choice(["all_flights", "international_only", "long_haul_only"]) if base_price > 50 else "all_flights",
-            # TIMELINESS
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "data_quality_version": "2.0"
         }
 
         service = inject_faults(service, "services")

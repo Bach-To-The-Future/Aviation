@@ -77,7 +77,7 @@ _FAULTS: dict[str, list] = {
     ],
 
     "airlines": [
-        _null("hub_code"),                         # missing required FK
+        _null("hub_airport_id"),                   # missing primary hub FK
         _set("iata_code", "DLT"),                  # 3 chars — must be exactly 2
         _set("status", "suspended"),               # not in {active, inactive}
         _set("fleet_size", "-10"),                 # negative fleet size
@@ -104,23 +104,23 @@ _FAULTS: dict[str, list] = {
     ],
 
     "employees": [
-        _null("iata"),                             # missing airline FK
+        _null("airline_iata"),                     # missing airline natural key
         _set("seniority_number", -1),              # negative seniority
         _set("role", "AI Copilot"),                # unknown role — not in enum
         _set("experience_years", -5),              # negative experience
     ],
 
     "flights": [
-        _null("flight_iata"),                      # missing primary key
-        _swap("departure_scheduled", "arrival_scheduled"),  # arrival before departure
-        _set("departure_delay_min", -999),         # extreme negative delay
-        _null("airline_iata"),                     # missing airline FK
+        _null("flight_iata"),                                               # missing primary key
+        _swap("departure_scheduled_utc", "arrival_scheduled_utc"),         # arrival before departure
+        _set("departure_delay_min", -999),                                  # extreme negative delay
+        _null("airline_iata"),                                              # missing airline FK
     ],
 
     "crews": [
-        _null("crew_id"),                          # missing employee FK
+        _null("employee_id"),                      # missing employee FK
         _swap("duty_start_time", "duty_end_time"), # duty ends before it starts
-        _set("role", "Navigator"),                 # obsolete role — not in enum
+        _null("flight_id"),                        # missing flight FK
     ],
 
     "bookings": [

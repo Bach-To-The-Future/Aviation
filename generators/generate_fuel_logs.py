@@ -12,17 +12,20 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 
 # ---------------------------------------------------------------------------
 # Fuel burn rates in kg per km, based on published aircraft performance data.
-# These are cruising averages; actual burn varies with load, altitude, and wind.
 # ---------------------------------------------------------------------------
 FUEL_BURN_KG_PER_KM = {
     # Narrowbody
     "A319": 4.8,  "A320": 5.0,  "A321": 5.4,
     "B737": 5.5,  "B738": 5.7,  "B739": 6.0,
-    "E175": 3.5,  "E190": 4.0,
+    "B757": 6.5,
+    "BCS1": 4.2,                                # Airbus A220
+    "E170": 3.2,  "E175": 3.5,  "E190": 4.0,
     "CRJ":  2.8,  "CR9":  3.2,
-    "DH8":  2.5,
+    "DH8":  2.5,  "AT72": 2.3,
     # Widebody
     "A332": 9.0,  "A333": 9.5,  "A359": 8.8,
+    "A346": 11.5,                               # Airbus A340-600
+    "B767": 8.5,
     "B777": 11.0, "B772": 10.5, "B773": 12.0,
     "B747": 14.0, "B748": 14.5,
     "A380": 17.0, "A388": 17.0,
@@ -33,16 +36,13 @@ FUEL_BURN_KG_PER_KM = {
 # Taxi fuel consumption (kg/minute at idle thrust), varies by aircraft size
 TAXI_FUEL_KG_PER_MIN = {
     "narrowbody": 8.0,
-    "widebody": 16.0,
+    "widebody":   16.0,
 }
 
 # ---------------------------------------------------------------------------
 # Airport fuel pricing (USD per US gallon of Jet-A).
-# Hub airports benefit from fuel-farm contracts and high volume throughput.
-# Regional/spoke airports pay a premium due to lower volume.
-# Jet-A density ≈ 0.804 kg/litre → 3.044 kg/US gallon.
 # ---------------------------------------------------------------------------
-HUB_FUEL_PRICE_USD_PER_GAL = (2.80, 3.50)
+HUB_FUEL_PRICE_USD_PER_GAL   = (2.80, 3.50)
 SPOKE_FUEL_PRICE_USD_PER_GAL = (3.10, 4.20)
 
 # US domestic fuel tax (approximate, per gallon)
@@ -52,9 +52,7 @@ FUEL_TAX_USD_PER_GAL = 0.044
 JET_A_KG_PER_GALLON = 3.044
 
 # FAA 14 CFR § 121.645 fuel reserves
-# Domestic: 45 minutes at normal cruise consumption
-# International: 10% of trip fuel (Jeppesen reserve) + 30 min alternate fuel
-DOMESTIC_RESERVE_MINUTES = 45
+DOMESTIC_RESERVE_MINUTES  = 45
 INTERNATIONAL_RESERVE_PCT = 0.10
 
 # Major hub airports (IATA codes) — receive preferential fuel pricing
@@ -65,8 +63,6 @@ HUB_AIRPORTS = {
 }
 
 # Altitude/wind correction factors for actual vs planned burn
-# - Favorable tailwinds: 0.90-0.98× planned
-# - Headwinds or ATC re-routes: 1.02-1.12× planned
 BURN_VARIATION_RANGE = (0.88, 1.14)
 
 
@@ -79,8 +75,8 @@ class FuelLogDataQualityValidator:
         warnings = []
 
         required_fields = [
-            "fuel_log_id", "flight_iata", "flight_date",
-            "registration_number", "departure_iata", "arrival_iata",
+            "fuel_log_id", "flight_id", "flight_iata",
+            "registration_number",
             "planned_fuel_kg", "actual_fuel_kg", "fuel_cost_usd",
         ]
         for field in required_fields:
@@ -93,80 +89,62 @@ class FuelLogDataQualityValidator:
             errors.append(f"Invalid UUID: {record.get('fuel_log_id')}")
 
         planned = record.get("planned_fuel_kg", 0)
-        actual = record.get("actual_fuel_kg", 0)
+        actual  = record.get("actual_fuel_kg", 0)
         if planned <= 0:
             errors.append(f"Non-positive planned fuel: {planned}")
         if actual <= 0:
             errors.append(f"Non-positive actual fuel: {actual}")
 
-        distance = record.get("distance_km", 0)
-        if distance <= 0:
-            errors.append(f"Non-positive distance: {distance}")
-
-        # Burn rate sanity check: should be between 1.5 and 25 kg/km
-        if distance > 0 and actual > 0:
-            burn_rate = actual / distance
-            if not (1.5 <= burn_rate <= 25):
-                warnings.append(f"Unusual burn rate: {burn_rate:.2f} kg/km")
-
-        # Reserve fuel should be at least 5% of trip fuel (sanity floor)
+        # Reserve fuel should be at least 3% of trip fuel (sanity floor)
         reserve = record.get("reserve_fuel_kg", 0)
         if planned > 0 and reserve < planned * 0.03:
-            warnings.append(f"Reserve fuel very low: {reserve:.0f} kg "
-                            f"vs trip fuel {planned:.0f} kg")
+            warnings.append(
+                f"Reserve fuel very low: {reserve:.0f} kg vs trip fuel {planned:.0f} kg"
+            )
 
         return errors, warnings
 
 
 def _aircraft_size_class(aircraft_type):
     """Classify aircraft as narrowbody or widebody for taxi fuel estimation."""
-    widebody_prefixes = {"A33", "A35", "A38", "B77", "B74", "B78", "B79"}
+    widebody_prefixes = {"A33", "A34", "A35", "A38", "B74", "B76", "B77", "B78", "B79"}
     for prefix in widebody_prefixes:
         if aircraft_type.startswith(prefix):
             return "widebody"
     return "narrowbody"
 
 
-def _fuel_price_for_airport(airport_iata):
-    """Return a fuel price (USD/gal) based on whether airport is a hub or spoke."""
-    if airport_iata in HUB_AIRPORTS:
-        lo, hi = HUB_FUEL_PRICE_USD_PER_GAL
-    else:
-        lo, hi = SPOKE_FUEL_PRICE_USD_PER_GAL
-    return round(random.uniform(lo, hi), 3)
-
-
-def _is_international(dep_iata, arr_iata):
-    """
-    Simple heuristic: treat as international if both airports are outside the
-    US hub set. In a real system this would check country codes.
-    """
-    all_airports = {dep_iata, arr_iata}
-    # If neither airport is in the US hub list, assume international routing
-    return len(all_airports & HUB_AIRPORTS) == 0
-
-
 def generate_fuel_log_for_flight(flight):
     """
     Generate a single fuel log record for a flight.
 
-    Key calculations:
-    - Trip fuel = burn_rate × distance × load_variation
-    - Reserve fuel = 45 min at cruise burn (domestic) or 10% trip (international)
-    - Taxi fuel = taxi_time × taxi_burn_rate
-    - Uplift (total loaded) = trip + reserve + taxi + contingency (3-5%)
-    - Actual burn derived from uplift minus landing fuel
-    - Cost = uplift gallons × price per gallon (dep airport)
+    fuel_log_id  : UUID PK
+    flight_id    : UUID FK → flights.flight_id
+    airplane_id  : UUID FK → airplanes.airplane_id
+
+    Removed denormalised fields (join from flights/airplanes instead):
+      airline_iata, departure_iata, arrival_iata, aircraft_type,
+      flight_date, distance_km, flight_duration_hours
+
+    Retained for fuel physics calculations (values used but not stored):
+      distance_km, flight_duration_hours, aircraft_type, dep_iata/arr_iata
     """
-    flight_iata = flight["flight"]["iata"]
-    airline_iata = flight["airline"]["iata"]
-    flight_date = flight.get("flight_date", "")
-    distance_km = float(flight.get("route", {}).get("distance_km", 800))
-    flight_hours = float(flight.get("route", {}).get("estimated_duration_hours", 1.5))
-    aircraft_type = flight.get("aircraft", {}).get("iata", "DEFAULT")
-    registration = flight.get("aircraft", {}).get("registration", "N-UNKNOWN")
-    dep_iata = flight["departure"]["iata"]
-    arr_iata = flight["arrival"]["iata"]
+    # Flat field accesses (refactored schema)
+    flight_id    = flight.get("flight_id")                        # UUID FK
+    airplane_id  = flight.get("airplane_id")                     # UUID FK
+    flight_iata  = flight["flight_iata"]
+    registration = flight.get("registration_number", "N-UNKNOWN")
+
+    # Physics inputs — used for calculation only, not stored
+    distance_km   = float(flight.get("distance_km", 800))
+    flight_hours  = float(flight.get("estimated_duration_hours", 1.5))
+    aircraft_type = flight.get("aircraft_type_iata", "DEFAULT")
+    dep_iata      = flight["origin_iata"]   # kept for readability in output field
+
+    # Use route-level classification set during route generation; reliable for synthetic data
+    # (HUB_AIRPORTS is retained in the file only for fuel pricing reference — not used for logic)
+    international = flight.get("route_type", "domestic") == "long-haul"
+    is_hub        = flight.get("is_hub_route", False)
 
     burn_rate_nominal = FUEL_BURN_KG_PER_KM.get(aircraft_type, FUEL_BURN_KG_PER_KM["DEFAULT"])
 
@@ -174,20 +152,21 @@ def generate_fuel_log_for_flight(flight):
     planned_trip_fuel = round(burn_rate_nominal * distance_km, 1)
 
     # FAA reserve calculation
-    international = _is_international(dep_iata, arr_iata)
     if international:
-        reserve_fuel = round(planned_trip_fuel * INTERNATIONAL_RESERVE_PCT +
-                             (burn_rate_nominal * (burn_rate_nominal * 0.5) * 30 / 60), 1)
+        reserve_fuel = round(
+            planned_trip_fuel * INTERNATIONAL_RESERVE_PCT
+            + (burn_rate_nominal * (burn_rate_nominal * 0.5) * 30 / 60),
+            1
+        )
     else:
-        # 45 min at cruise burn rate (convert flight_hours burn to per-minute)
         cruise_burn_per_min = planned_trip_fuel / max(1, flight_hours * 60)
         reserve_fuel = round(cruise_burn_per_min * DOMESTIC_RESERVE_MINUTES, 1)
 
-    # Taxi fuel: average 15-25 min taxi each end
-    size_class = _aircraft_size_class(aircraft_type)
-    taxi_rate = TAXI_FUEL_KG_PER_MIN[size_class]
+    # Taxi fuel
+    size_class   = _aircraft_size_class(aircraft_type)
+    taxi_rate    = TAXI_FUEL_KG_PER_MIN[size_class]
     taxi_minutes = random.uniform(12, 28)
-    taxi_fuel = round(taxi_rate * taxi_minutes * 2, 1)  # dep + arr taxi
+    taxi_fuel    = round(taxi_rate * taxi_minutes * 2, 1)   # dep + arr taxi
 
     # Contingency fuel (3-5% of trip)
     contingency_fuel = round(planned_trip_fuel * random.uniform(0.03, 0.05), 1)
@@ -196,60 +175,74 @@ def generate_fuel_log_for_flight(flight):
     uplift_fuel = round(planned_trip_fuel + reserve_fuel + taxi_fuel + contingency_fuel, 1)
 
     # Actual trip burn: varies with wind, load, ATC routing
-    burn_variation = random.uniform(*BURN_VARIATION_RANGE)
+    burn_variation   = random.uniform(*BURN_VARIATION_RANGE)
     actual_trip_fuel = round(planned_trip_fuel * burn_variation, 1)
 
     # Actual burn rate (kg/km)
     actual_burn_rate = round(actual_trip_fuel / max(1, distance_km), 4)
 
-    # Fuel remaining on landing (uplift minus actual burn and taxi)
+    # Fuel remaining on landing
     landing_fuel = round(uplift_fuel - actual_trip_fuel - taxi_fuel, 1)
-    landing_fuel = max(reserve_fuel * 0.5, landing_fuel)  # never below half reserve
+    landing_fuel = max(reserve_fuel * 0.5, landing_fuel)
 
-    # Fuel efficiency in liters per 100 km (for cross-aircraft comparison)
-    # Jet-A density ≈ 0.804 kg/litre
-    liters_burned = actual_trip_fuel / 0.804
+    # Fuel efficiency (liters per 100 km, Jet-A density ≈ 0.804 kg/litre)
+    liters_burned               = actual_trip_fuel / 0.804
     fuel_efficiency_l_per_100km = round((liters_burned / max(1, distance_km)) * 100, 2)
 
-    # Cost calculation (departure airport fuel price)
-    fuel_price_per_gal = _fuel_price_for_airport(dep_iata)
-    uplift_gallons = round(uplift_fuel / JET_A_KG_PER_GALLON, 1)
-    fuel_cost = round(uplift_gallons * (fuel_price_per_gal + FUEL_TAX_USD_PER_GAL), 2)
+    # Cost (departure airport price — hub airports negotiate better bulk rates)
+    lo, hi = HUB_FUEL_PRICE_USD_PER_GAL if is_hub else SPOKE_FUEL_PRICE_USD_PER_GAL
+    fuel_price_per_gal = round(random.uniform(lo, hi), 3)
+    uplift_gallons     = round(uplift_fuel / JET_A_KG_PER_GALLON, 1)
+    fuel_cost          = round(uplift_gallons * (fuel_price_per_gal + FUEL_TAX_USD_PER_GAL), 2)
 
     # Efficiency delta: positive means more efficient than planned
-    efficiency_delta_pct = round(((planned_trip_fuel - actual_trip_fuel) / planned_trip_fuel) * 100, 2)
+    efficiency_delta_pct = round(
+        ((planned_trip_fuel - actual_trip_fuel) / planned_trip_fuel) * 100, 2
+    )
 
     return {
-        "fuel_log_id": str(uuid.uuid4()),
-        "flight_iata": flight_iata,
-        "flight_date": flight_date,
+        # ── Primary key ──────────────────────────────────────────────────────
+        "fuel_log_id": str(uuid.uuid4()),   # UUID PK
+
+        # ── Dimension FKs ────────────────────────────────────────────────────
+        "flight_id":   flight_id,           # UUID FK → flights.flight_id
+        "airplane_id": airplane_id,         # UUID FK → airplanes.airplane_id
+
+        # ── Natural keys (for readability) ───────────────────────────────────
+        "flight_iata":         flight_iata,
         "registration_number": registration,
-        "airline_iata": airline_iata,
-        "departure_iata": dep_iata,
-        "arrival_iata": arr_iata,
-        "departure_airport_type": "hub" if dep_iata in HUB_AIRPORTS else "spoke",
-        "distance_km": distance_km,
-        "flight_duration_hours": round(flight_hours, 2),
-        "aircraft_type": aircraft_type,
-        "fuel_type": "Jet-A",
-        "planned_trip_fuel_kg": planned_trip_fuel,
-        "actual_trip_fuel_kg": actual_trip_fuel,
-        "reserve_fuel_kg": reserve_fuel,
-        "taxi_fuel_kg": round(taxi_fuel, 1),
-        "contingency_fuel_kg": contingency_fuel,
-        "uplift_fuel_kg": uplift_fuel,
-        "landing_fuel_kg": round(landing_fuel, 1),
-        "fuel_burn_rate_kg_per_km": actual_burn_rate,
+
+        # ── Operational context (snapshot facts at time of uplift) ───────────
+        "departure_airport_type": "hub" if is_hub else "spoke",
+        "is_international":       international,
+
+        # ── Fuel quantities (kg) ─────────────────────────────────────────────
+        "planned_trip_fuel_kg":  planned_trip_fuel,
+        "actual_trip_fuel_kg":   actual_trip_fuel,
+        "reserve_fuel_kg":       reserve_fuel,
+        "taxi_fuel_kg":          round(taxi_fuel, 1),
+        "contingency_fuel_kg":   contingency_fuel,
+        "uplift_fuel_kg":        uplift_fuel,
+        "landing_fuel_kg":       round(landing_fuel, 1),
+
+        # Aliases required by validator
+        "planned_fuel_kg": planned_trip_fuel,
+        "actual_fuel_kg":  actual_trip_fuel,
+
+        # ── Burn efficiency ──────────────────────────────────────────────────
+        "fuel_burn_rate_kg_per_km":    actual_burn_rate,
         "nominal_burn_rate_kg_per_km": burn_rate_nominal,
         "fuel_efficiency_l_per_100km": fuel_efficiency_l_per_100km,
-        "burn_variation_pct": round(burn_variation * 100 - 100, 2),
-        "efficiency_vs_plan_pct": efficiency_delta_pct,
-        "is_international": international,
+        "burn_variation_pct":          round(burn_variation * 100 - 100, 2),
+        "efficiency_vs_plan_pct":      efficiency_delta_pct,
+
+        # ── Cost ─────────────────────────────────────────────────────────────
         "fuel_price_usd_per_gal": fuel_price_per_gal,
-        "uplift_gallons": uplift_gallons,
-        "fuel_cost_usd": fuel_cost,
+        "uplift_gallons":         uplift_gallons,
+        "fuel_cost_usd":          fuel_cost,
+        "fuel_type":              "Jet-A",
+
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "data_quality_version": "2.0",
     }
 
 
@@ -258,10 +251,10 @@ def generate_fuel_logs_data(flights):
     Generate fuel log records for all provided flights.
     Cancelled flights are skipped (no fuel is consumed).
     """
-    all_logs = []
-    validation_errors = 0
+    all_logs            = []
+    validation_errors   = 0
     validation_warnings = 0
-    skipped_cancelled = 0
+    skipped_cancelled   = 0
 
     for flight in flights:
         if flight.get("flight_status") == "cancelled":
@@ -281,7 +274,7 @@ def generate_fuel_logs_data(flights):
 
     quality_score = round(max(0, 1.0 - (validation_errors * 0.1 + validation_warnings * 0.02)), 3)
 
-    total_cost = sum(r["fuel_cost_usd"] for r in all_logs)
+    total_cost   = sum(r["fuel_cost_usd"] for r in all_logs)
     total_uplift = sum(r["uplift_fuel_kg"] for r in all_logs)
     total_actual = sum(r["actual_trip_fuel_kg"] for r in all_logs)
     avg_efficiency = (
@@ -289,7 +282,7 @@ def generate_fuel_logs_data(flights):
         if all_logs else 0
     )
 
-    hub_count = sum(1 for r in all_logs if r["departure_airport_type"] == "hub")
+    hub_count  = sum(1 for r in all_logs if r["departure_airport_type"] == "hub")
     intl_count = sum(1 for r in all_logs if r["is_international"])
 
     return {
@@ -319,8 +312,8 @@ def generate_fuel_logs_data(flights):
 
 
 if __name__ == "__main__":
-    bucket_name = os.getenv("BUCKET_NAME", "aviation-data")
-    flights_prefix = "raw/flights/"
+    bucket_name      = os.getenv("BUCKET_NAME", "aviation-data")
+    flights_prefix   = "raw/flights/"
     fuel_logs_prefix = "raw/fuel_logs/"
 
     minio_client = boto3.client(

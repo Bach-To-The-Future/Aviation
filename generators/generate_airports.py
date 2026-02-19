@@ -63,6 +63,56 @@ US_STATES = {
         "name": "Michigan", "timezone": "America/Detroit", "gmt_offset": -5,
         "lat_range": (41.7, 48.3), "lon_range": (-90.4, -82.4),
         "region": "Midwest", "climate_zone": "humid_continental"
+    },
+    "AZ": {
+        "name": "Arizona", "timezone": "America/Phoenix", "gmt_offset": -7,
+        "lat_range": (31.3, 37.0), "lon_range": (-114.8, -109.0),
+        "region": "West", "climate_zone": "desert"
+    },
+    "WA": {
+        "name": "Washington", "timezone": "America/Los_Angeles", "gmt_offset": -8,
+        "lat_range": (45.5, 49.0), "lon_range": (-124.7, -116.9),
+        "region": "West", "climate_zone": "oceanic"
+    },
+    "CO": {
+        "name": "Colorado", "timezone": "America/Denver", "gmt_offset": -7,
+        "lat_range": (36.9, 41.0), "lon_range": (-109.1, -102.0),
+        "region": "West", "climate_zone": "semi_arid"
+    },
+    "NV": {
+        "name": "Nevada", "timezone": "America/Los_Angeles", "gmt_offset": -8,
+        "lat_range": (35.0, 42.0), "lon_range": (-120.0, -114.0),
+        "region": "West", "climate_zone": "desert"
+    },
+    "MN": {
+        "name": "Minnesota", "timezone": "America/Chicago", "gmt_offset": -6,
+        "lat_range": (43.5, 49.4), "lon_range": (-97.2, -89.5),
+        "region": "Midwest", "climate_zone": "humid_continental"
+    },
+    "TN": {
+        "name": "Tennessee", "timezone": "America/Chicago", "gmt_offset": -6,
+        "lat_range": (34.9, 36.7), "lon_range": (-90.3, -81.6),
+        "region": "South", "climate_zone": "humid_subtropical"
+    },
+    "VA": {
+        "name": "Virginia", "timezone": "America/New_York", "gmt_offset": -5,
+        "lat_range": (36.5, 39.5), "lon_range": (-83.7, -75.2),
+        "region": "South", "climate_zone": "humid_subtropical"
+    },
+    "MA": {
+        "name": "Massachusetts", "timezone": "America/New_York", "gmt_offset": -5,
+        "lat_range": (41.2, 42.9), "lon_range": (-73.5, -69.9),
+        "region": "Northeast", "climate_zone": "humid_continental"
+    },
+    "MO": {
+        "name": "Missouri", "timezone": "America/Chicago", "gmt_offset": -6,
+        "lat_range": (35.9, 40.6), "lon_range": (-95.8, -89.1),
+        "region": "Midwest", "climate_zone": "humid_continental"
+    },
+    "WI": {
+        "name": "Wisconsin", "timezone": "America/Chicago", "gmt_offset": -6,
+        "lat_range": (42.5, 47.0), "lon_range": (-92.9, -86.8),
+        "region": "Midwest", "climate_zone": "humid_continental"
     }
 }
 
@@ -143,12 +193,16 @@ def generate_fake_airport():
     latitude = round(random.uniform(lat_min, lat_max), 6)
     longitude = round(random.uniform(lon_min, lon_max), 6)
 
-    # Elevation varies by geography: coastal low, central moderate
-    if state_code in ['FL', 'NC']:
+    # Elevation varies by geography: coastal low, high-altitude interior, flat midwest
+    if state_code in ['FL', 'NC', 'VA', 'MA']:
         elevation = random.randint(0, 400)
-    elif state_code in ['CA']:
+    elif state_code in ['CA', 'WA', 'NV']:
         elevation = random.randint(0, 1500)
-    elif state_code in ['IL', 'OH', 'PA', 'MI', 'NY']:
+    elif state_code in ['CO']:
+        elevation = random.randint(4500, 7000)   # Rocky Mountain airports are high
+    elif state_code in ['AZ']:
+        elevation = random.randint(1000, 5000)
+    elif state_code in ['IL', 'OH', 'PA', 'MI', 'NY', 'MN', 'MO', 'WI', 'TN']:
         elevation = random.randint(200, 1200)
     else:
         elevation = random.randint(300, 2000)
@@ -168,12 +222,12 @@ def generate_fake_airport():
         "airport_name": airport_name,
         "iata_code": iata_code,
         "icao_code": icao_code,
-        "latitude": str(latitude),
-        "longitude": str(longitude),
-        "elevation_ft": str(elevation),
-        "geoname_id": str(fake.random_int(min=4000000, max=9999999)),
+        "latitude": latitude,
+        "longitude": longitude,
+        "elevation_ft": elevation,
+        "geoname_id": fake.random_int(min=4000000, max=9999999),
         "timezone": state_info['timezone'],
-        "gmt_offset": str(state_info['gmt_offset']),
+        "gmt_offset": state_info['gmt_offset'],
         "phone_number": fake.phone_number(),
         "country_name": "United States",
         "country_iso2": "US",
@@ -185,7 +239,6 @@ def generate_fake_airport():
         "region": state_info['region'],
         "climate_zone": state_info['climate_zone'],
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "data_quality_version": "2.0"
     }
 
     airport = inject_faults(airport, "airports")

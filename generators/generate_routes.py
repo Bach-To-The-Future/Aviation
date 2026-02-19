@@ -1,6 +1,7 @@
 import json
 import os
 import random
+import uuid
 from faker import Faker
 import boto3
 import logging
@@ -23,13 +24,13 @@ class RouteDataQualityValidator:
         errors = []
         warnings = []
 
-        required_fields = ['route_id', 'departure', 'arrival', 'airline', 'flight']
+        required_fields = ['route_id', 'departure_iata', 'arrival_iata', 'airline_iata', 'flight_number']
         for field in required_fields:
             if not route.get(field):
                 errors.append(f"Missing required field: {field}")
 
-        dep_iata = route.get('departure', {}).get('iata')
-        arr_iata = route.get('arrival', {}).get('iata')
+        dep_iata = route.get('departure_iata')
+        arr_iata = route.get('arrival_iata')
 
         if dep_iata and len(dep_iata) != 3:
             errors.append(f"Invalid departure IATA: {dep_iata}")
@@ -39,8 +40,8 @@ class RouteDataQualityValidator:
         if dep_iata == arr_iata:
             errors.append(f"Route to same airport: {dep_iata}")
 
-        dep_time = route.get('departure', {}).get('time')
-        arr_time = route.get('arrival', {}).get('time')
+        dep_time = route.get('departure_time')
+        arr_time = route.get('arrival_time')
 
         time_pattern = r'^([01]\d|2[0-3]):([0-5]\d):([0-5]\d)$'
         if dep_time and not re.match(time_pattern, dep_time):
@@ -48,8 +49,8 @@ class RouteDataQualityValidator:
         if arr_time and not re.match(time_pattern, arr_time):
             errors.append(f"Invalid arrival time format: {arr_time}")
 
-        flight_num = route.get('flight', {}).get('number')
-        if flight_num and not flight_num.isdigit():
+        flight_num = route.get('flight_number')
+        if flight_num and not str(flight_num).isdigit():
             warnings.append(f"Non-numeric flight number: {flight_num}")
 
         return errors, warnings
@@ -69,7 +70,6 @@ class RouteDataQualityValidator:
 def assign_airline_hubs(airlines, airports):
     """
     Assign each active airline 1-3 hub airports drawn from the actual airports list.
-    Hub count scales with fleet size: small carriers get 1, major carriers get up to 3.
     Returns a dict: airline_iata -> [hub_iata, ...]
     """
     airport_codes = [a['iata_code'] for a in airports if a.get('iata_code')]
@@ -80,16 +80,15 @@ def assign_airline_hubs(airlines, airports):
             continue
         fleet_size = int(airline.get('fleet_size', 50))
 
-        # Use hub_codes from airline record if they are real airport codes
+        # Use hub_iata_codes from airline record (renamed from hub_codes)
         existing_hubs = [
-            h for h in airline.get('hub_codes', [])
+            h for h in airline.get('hub_iata_codes', [])
             if h in airport_codes
         ]
 
         if existing_hubs:
             hub_assignments[airline['iata_code']] = existing_hubs
         else:
-            # Fallback: assign random airports
             num_hubs = 3 if fleet_size > 200 else (2 if fleet_size > 100 else 1)
             hubs = random.sample(airport_codes, min(num_hubs, len(airport_codes)))
             hub_assignments[airline['iata_code']] = hubs
@@ -98,27 +97,20 @@ def assign_airline_hubs(airlines, airports):
 
 
 def generate_departure_times_for_route(distance_km, freq_index):
-    """
-    Generate a distinct departure slot for one frequency on a given route.
-    Slots are spread across the operating day (06:00-22:00).
-    Short routes have more daily frequencies.
-    """
+    """Generate a distinct departure slot for one frequency on a given route."""
     avg_speed_kmh = 850
-    flight_hours = distance_km / avg_speed_kmh + 0.5  # +30 min taxi/holding
+    flight_hours = distance_km / avg_speed_kmh + 0.5
 
-    # Operating window 06:00 – 22:00 (960 minutes)
-    window_start = 6 * 60          # 06:00 in minutes from midnight
-    window_end = 22 * 60           # 22:00 in minutes from midnight
+    window_start = 6 * 60
+    window_end = 22 * 60
     window_size = window_end - window_start
 
-    # Spread slots evenly; add small jitter to avoid exact regularity
     if freq_index == 0:
         slot_base = window_start + random.randint(0, 60)
     else:
         slot_base = window_start + int(window_size * freq_index / 10) + random.randint(-15, 15)
         slot_base = max(window_start, min(window_end - 60, slot_base))
 
-    # Round to nearest 5-minute block (airlines schedule on :00, :05, :30, :35)
     slot_base = (slot_base // 5) * 5
 
     dep_hour = slot_base // 60
@@ -136,44 +128,43 @@ def generate_departure_times_for_route(distance_km, freq_index):
 
 
 def route_daily_frequency(distance_km):
-    """
-    Determine how many daily departures a route gets based on distance.
-    Short-haul routes have many more frequencies than long-haul.
-    """
+    """Determine how many daily departures a route gets based on distance."""
     if distance_km < 300:
-        return random.randint(4, 8)   # Very short: commuter service
+        return random.randint(4, 8)
     elif distance_km < 800:
-        return random.randint(3, 6)   # Short-haul
+        return random.randint(3, 6)
     elif distance_km < 2000:
-        return random.randint(2, 4)   # Medium-haul
+        return random.randint(2, 4)
     elif distance_km < 4000:
-        return random.randint(1, 3)   # Long domestic
+        return random.randint(1, 3)
     else:
-        return random.randint(1, 2)   # Ultra long-haul
+        return random.randint(1, 2)
 
 
 def generate_hub_spoke_routes(airports, airlines):
     """
-    Build a realistic hub-spoke route network.
+    Build a realistic hub-spoke route network with flat, OLTP-ready records.
 
-    Each active airline operates:
-      - Hub-to-all-spokes routes (outbound from each hub)
-      - Hub-to-hub routes if the airline has multiple hubs
-      - Multiple daily frequencies per route based on distance
-
-    Routes shorter than 50 km are excluded as unrealistic.
+    Each route record includes:
+    - route_id: UUID PK
+    - origin_airport_id / dest_airport_id: UUID FKs → airports
+    - airline_id: UUID FK → airlines
+    - Flat departure_* / arrival_* / flight_* fields (no nested objects)
+    - origin_latitude / origin_longitude / dest_latitude / dest_longitude
+      (stored for live position interpolation in the flight status producer)
     """
     if not airports or not airlines:
         raise ValueError("airports and airlines must be non-empty lists")
 
     airport_map = {a['iata_code']: a for a in airports if a.get('iata_code')}
+
     hub_assignments = assign_airline_hubs(
         [a for a in airlines if a.get('status') == 'active'],
         airports
     )
 
     routes = []
-    seen_route_freq = set()   # (airline_iata, dep_iata, arr_iata, dep_time) uniqueness
+    seen_route_freq = set()
 
     for airline in airlines:
         if airline.get('status') != 'active':
@@ -183,22 +174,20 @@ def generate_hub_spoke_routes(airports, airlines):
         airline_icao = airline['icao_code']
         airline_name = airline['airline_name']
         callsign = airline.get('callsign', '')
+        airline_id = airline.get('airline_id')          # UUID FK
 
         hubs = hub_assignments.get(airline_iata, [])
         if not hubs:
             continue
 
-        # Determine spoke airports: all airports that are not this airline's hubs
         spoke_codes = [code for code in airport_map if code not in hubs]
 
-        # Build route list: hub → spoke for each hub, and hub → hub if multiple hubs
         route_pairs = []
         for hub_code in hubs:
             for spoke_code in spoke_codes:
                 route_pairs.append((hub_code, spoke_code))
-                route_pairs.append((spoke_code, hub_code))   # Return leg
+                route_pairs.append((spoke_code, hub_code))
 
-        # Add hub-to-hub routes for multi-hub carriers
         if len(hubs) > 1:
             for i, h1 in enumerate(hubs):
                 for h2 in hubs[i + 1:]:
@@ -232,9 +221,7 @@ def generate_hub_spoke_routes(airports, airlines):
                     distance_km, freq_idx
                 )
 
-                # Assign flight number: unique per airline+route+frequency
                 flight_number = str(random.randint(100, 9999))
-                route_id = f"{airline_iata}-{dep_code}{arr_code}-{freq_idx + 1}"
 
                 freq_key = (airline_iata, dep_code, arr_code, dep_time)
                 if freq_key in seen_route_freq:
@@ -242,51 +229,64 @@ def generate_hub_spoke_routes(airports, airlines):
                 seen_route_freq.add(freq_key)
 
                 route = {
-                    "route_id": route_id,
-                    "departure": {
-                        "airport": dep_airport.get("airport_name", "Unknown"),
-                        "timezone": dep_airport.get("timezone", "UTC"),
-                        "iata": dep_code,
-                        "icao": dep_airport.get("icao_code", ""),
-                        "terminal": str(random.randint(1, 4)),
-                        "time": dep_time
-                    },
-                    "arrival": {
-                        "airport": arr_airport.get("airport_name", "Unknown"),
-                        "timezone": arr_airport.get("timezone", "UTC"),
-                        "iata": arr_code,
-                        "icao": arr_airport.get("icao_code", ""),
-                        "terminal": str(random.randint(1, 4)),
-                        "time": arr_time
-                    },
-                    "airline": {
-                        "name": airline_name,
-                        "callsign": callsign,
-                        "iata": airline_iata,
-                        "icao": airline_icao
-                    },
-                    "flight": {
-                        "number": flight_number,
-                        "iata": airline_iata + flight_number,
-                        "icao": airline_icao + flight_number
-                    },
+                    "route_id": str(uuid.uuid4()),                          # UUID PK
+
+                    # Dimension FKs
+                    "origin_airport_id": dep_airport.get('airport_id'),     # UUID FK → airports
+                    "dest_airport_id": arr_airport.get('airport_id'),       # UUID FK → airports
+                    "airline_id": airline_id,                               # UUID FK → airlines
+
+                    # Departure (flat — no nested object)
+                    "departure_iata": dep_code,
+                    "departure_icao": dep_airport.get("icao_code", ""),
+                    "departure_airport_name": dep_airport.get("airport_name", "Unknown"),
+                    "departure_timezone": dep_airport.get("timezone", "UTC"),
+                    "departure_terminal": str(random.randint(1, 4)),
+                    "departure_time": dep_time,                             # HH:MM:SS schedule time
+
+                    # Arrival (flat)
+                    "arrival_iata": arr_code,
+                    "arrival_icao": arr_airport.get("icao_code", ""),
+                    "arrival_airport_name": arr_airport.get("airport_name", "Unknown"),
+                    "arrival_timezone": arr_airport.get("timezone", "UTC"),
+                    "arrival_terminal": str(random.randint(1, 4)),
+                    "arrival_time": arr_time,
+
+                    # Airline natural keys (retained for readability)
+                    "airline_iata": airline_iata,
+                    "airline_icao": airline_icao,
+                    "airline_name": airline_name,
+                    "callsign": callsign,
+
+                    # Flight identifiers (flat)
+                    "flight_number": flight_number,
+                    "flight_iata": airline_iata + flight_number,
+                    "flight_icao": airline_icao + flight_number,
+
+                    # Route metrics
                     "distance_km": round(distance_km, 1),
                     "estimated_duration_hours": flight_hours,
                     "route_type": route_type,
                     "daily_frequency": daily_freq,
                     "frequency_index": freq_idx + 1,
                     "is_hub_route": dep_code in hubs or arr_code in hubs,
+
+                    # Coordinates (for live position interpolation in flight status producer)
+                    "origin_latitude": dep_lat,
+                    "origin_longitude": dep_lon,
+                    "dest_latitude": arr_lat,
+                    "dest_longitude": arr_lon,
+
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                    "data_quality_version": "2.0"
                 }
 
                 route = inject_faults(route, "routes")
                 errors, warnings = RouteDataQualityValidator.validate_route(route)
                 if errors:
-                    logging.error(f"Route validation errors for {route_id}: {errors}")
+                    logging.error(f"Route validation errors for {route['route_id']}: {errors}")
                     continue
                 if warnings:
-                    logging.warning(f"Route validation warnings for {route_id}: {warnings}")
+                    logging.warning(f"Route validation warnings: {warnings}")
 
                 routes.append(route)
 

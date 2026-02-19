@@ -55,11 +55,10 @@ def upload_airports(**kwargs):
 
 def upload_airlines():
     ensure_bucket()
-    # Pass real airport IATA codes so airlines get assigned real hub codes
+    # Pass full airport objects so airlines get hub_airport_id UUID FKs assigned
     airports_raw = load_json_from_minio(minio_client, BUCKET_NAME, "raw/airports/")
-    airport_iata_codes = [a["iata_code"] for a in airports_raw if a.get("iata_code")]
 
-    data = generate_airlines_data(num_records=30, airport_iata_codes=airport_iata_codes)
+    data = generate_airlines_data(num_records=30, airports=airports_raw)
     key = f"raw/airlines/airlines_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.json"
     minio_client.put_object(
         Bucket=BUCKET_NAME, Key=key,
@@ -98,7 +97,9 @@ def upload_airplanes(**kwargs):
 def upload_employees(**kwargs):
     ensure_bucket()
     airlines = load_json_from_minio(minio_client, BUCKET_NAME, "raw/airlines/")
-    data = generate_employees_data(airlines, num_per_airline=40)
+    # airports required so employees are distributed across all hubs (multi-hub UUID FKs)
+    airports = load_json_from_minio(minio_client, BUCKET_NAME, "raw/airports/")
+    data = generate_employees_data(airlines, num_per_airline=40, airports=airports)
     key = f"raw/employees/employees_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.json"
     minio_client.put_object(
         Bucket=BUCKET_NAME, Key=key,
@@ -163,10 +164,11 @@ with DAG(
 
     # Dependency graph:
     #   airports → airlines → airplanes → routes
-    #                       → employees
-    #                       → maintenance (needs airplane fleet)
+    #   airports ──────────────────────→ employees  (needs hub UUID lookups)
+    #   airlines ──────────────────────→ employees
+    #                         airplanes → maintenance
     #   (services is independent)
     t_airports >> t_airlines >> t_airplanes >> t_routes
-    t_airlines >> t_employees
+    [t_airports, t_airlines] >> t_employees
     t_airplanes >> t_maintenance
     t_services

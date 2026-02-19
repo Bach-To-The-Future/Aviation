@@ -133,7 +133,17 @@ def build_status_event(flight: dict, airport_idx: dict, now: datetime) -> dict:
     """
     Build a flight-status Kafka event from a MinIO flight record.
 
-    Schema:
+    Uses the flat flight schema (refactored for OLTP):
+      flight_iata, flight_date, airline_iata, airline_name, flight_status,
+      origin_iata, dest_iata,
+      departure_scheduled_utc, arrival_scheduled_utc,
+      departure_estimated_utc, arrival_estimated_utc,
+      departure_actual_utc, arrival_actual_utc,
+      departure_delay_min, arrival_delay_min,
+      registration_number, aircraft_type_iata,
+      route_id, distance_km
+
+    Schema of emitted event:
       event_type          : "flight_status_update"
       flight_iata         : "AA1234"
       flight_date         : "YYYY-MM-DD"
@@ -152,52 +162,64 @@ def build_status_event(flight: dict, airport_idx: dict, now: datetime) -> dict:
       arrival_delay_min   : int
       aircraft_registration: "N12345"
       aircraft_type       : "B738"
-      route_id            : str | null
+      route_id            : UUID | null
       distance_km         : float | null
       timestamp           : ISO-8601 (event generation time)
       live                : { latitude, longitude, altitude_ft, heading_deg,
                               speed_kts, vertical_speed_fpm, progress_pct,
-                              is_ground }  — only fully populated for active flights
+                              is_ground }
     """
     status = flight.get("flight_status", "scheduled")
-    dep = flight["departure"]
-    arr = flight["arrival"]
-    route = flight.get("route", {})
 
     event = {
-        "event_type": "flight_status_update",
-        "flight_iata": flight["flight"]["iata"],
-        "flight_date": flight.get("flight_date"),
-        "airline_iata": flight["airline"]["iata"],
-        "airline_name": flight["airline"]["name"],
-        "status": status,
-        "departure_iata": dep["iata"],
-        "arrival_iata": arr["iata"],
-        "departure_scheduled": dep["scheduled"],
-        "arrival_scheduled": arr["scheduled"],
-        "departure_estimated": dep.get("estimated"),
-        "arrival_estimated": arr.get("estimated"),
-        "departure_actual": dep.get("actual"),
-        "arrival_actual": arr.get("actual"),
-        "departure_delay_min": dep.get("delay", 0),
-        "arrival_delay_min": arr.get("delay", 0),
-        "aircraft_registration": flight["aircraft"]["registration"],
-        "aircraft_type": flight["aircraft"]["iata"],
-        "route_id": route.get("route_id"),
-        "distance_km": route.get("distance_km"),
+        "event_type":   "flight_status_update",
+        "flight_iata":  flight["flight_iata"],
+        "flight_date":  flight.get("flight_date"),
+        "airline_iata": flight["airline_iata"],
+        "airline_name": flight["airline_name"],
+        "status":       status,
+
+        # Airport natural keys
+        "departure_iata": flight["origin_iata"],
+        "arrival_iata":   flight["dest_iata"],
+
+        # Timestamps (flat field names)
+        "departure_scheduled": flight["departure_scheduled_utc"],
+        "arrival_scheduled":   flight["arrival_scheduled_utc"],
+        "departure_estimated": flight.get("departure_estimated_utc"),
+        "arrival_estimated":   flight.get("arrival_estimated_utc"),
+        "departure_actual":    flight.get("departure_actual_utc"),
+        "arrival_actual":      flight.get("arrival_actual_utc"),
+
+        # Delays
+        "departure_delay_min": flight.get("departure_delay_min", 0),
+        "arrival_delay_min":   flight.get("arrival_delay_min", 0),
+
+        # Aircraft
+        "aircraft_registration": flight["registration_number"],
+        "aircraft_type":         flight.get("aircraft_type_iata", ""),
+
+        # Route
+        "route_id":   flight.get("route_id"),
+        "distance_km": flight.get("distance_km"),
+
         "timestamp": now.isoformat(),
         "live": None,
     }
 
     if status == "active":
         event["live"] = _live_position(
-            dep_iata=dep["iata"],
-            arr_iata=arr["iata"],
-            dep_est_str=dep.get("estimated", dep["scheduled"]),
-            arr_est_str=arr.get("estimated", arr["scheduled"]),
+            dep_iata=flight["origin_iata"],
+            arr_iata=flight["dest_iata"],
+            dep_est_str=flight.get(
+                "departure_estimated_utc", flight["departure_scheduled_utc"]
+            ),
+            arr_est_str=flight.get(
+                "arrival_estimated_utc", flight["arrival_scheduled_utc"]
+            ),
             airport_idx=airport_idx,
             now=now,
-            distance_km=float(route.get("distance_km", 800)),
+            distance_km=float(flight.get("distance_km", 800)),
         ) or {"is_ground": False}
     else:
         event["live"] = {"is_ground": True}
@@ -274,7 +296,7 @@ if __name__ == "__main__":
                     status_counts[s] = status_counts.get(s, 0) + 1
                 except Exception as exc:
                     errors += 1
-                    fid = flight.get("flight", {}).get("iata", "?")
+                    fid = flight.get("flight_iata", "?")
                     logging.error(f"Failed to build/send event for {fid}: {exc}")
 
             producer.flush()
